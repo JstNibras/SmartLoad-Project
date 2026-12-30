@@ -1,0 +1,653 @@
+Table platform_configurations [headercolor: #175e7a] {
+	configuration_id bigint [ pk, increment ]
+	setting_key varchar(100) [ not null, unique ]
+	setting_value numeric(10,2) [ not null ]
+	effective_from timestamptz [ note: 'Used by maintenance_mode: when maintenance started' ]
+	effective_until timestamptz [ note: 'Used by maintenance_mode: expected return time shown to users' ]
+	description text
+	updated_by bigint [ not null ]
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	Note: 'Admin-managed settings, including advance_payment_percentage, shipper_commission_percentage, transporter_commission_percentage, ai_daily_message_limit and maintenance_mode (1 = on, 0 = off). Admins can still log in during maintenance.'
+}
+
+Table notifications [headercolor: #175e7a] {
+	notification_id bigint [ pk, increment, not null ]
+	user_id bigint [ not null ]
+	notification_type varchar(50) [ not null ]
+	title varchar(200) [ not null ]
+	message text [ not null ]
+	related_entity_type varchar(50)
+	related_id bigint
+	is_read boolean [ not null, default: false ]
+	read_at timestamptz
+	created_at timestamptz [ not null, default: `now()` ]
+
+	Note: 'In-app notifications are permanent. related_id is polymorphic and validated by the backend.'
+}
+
+Table documents [headercolor: #175e7a] {
+	document_id bigint [ pk, increment, not null ]
+	verification_id bigint [ not null ]
+	document_type varchar(100) [ not null ]
+	document_name varchar(255) [ not null ]
+	file_url text [ not null ]
+	document_status varchar(30) [ not null, default: 'pending', note: 'pending, approved, rejected, resubmission_required (Admin asked for a new scan)' ]
+	rejection_reason text [ note: 'Required when document_status is rejected or resubmission_required. Shown to the user. Cleared when a new file is uploaded.' ]
+	is_required boolean [ not null, default: true ]
+	expiry_date date [ note: 'For documents that expire, such as insurance and permit. The user is reminded before this date.' ]
+	uploaded_at timestamptz [ not null, default: `now()` ]
+
+	indexes {
+		(verification_id, document_type) [ unique ]
+	}
+
+	Note: 'One current document per document type. Admin decides each document separately. A new upload after a rejection or a new scan request updates the existing record. Fitness Certificate and Permit may be conditionally required.'
+}
+
+Table verifications [headercolor: #175e7a] {
+	verification_id bigint [ pk, increment, not null ]
+	user_id bigint [ not null, unique ]
+	verification_status varchar(30) [ not null, default: 'pending', note: 'pending, approved, rejected, resubmission_required' ]
+	submitted_at timestamptz [ note: 'Null until the person submits the verification. The row is created when the first document is uploaded.' ]
+	reviewed_at timestamptz
+	reviewed_by bigint
+	rejection_reason text [ note: 'Overall reason. The reason for each document is in documents.rejection_reason.' ]
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	Note: 'One current verification record per user. Resubmission updates the same record.'
+}
+
+Table messages [headercolor: #175e7a] {
+	message_id bigint [ pk, increment, not null ]
+	conversation_id bigint [ not null ]
+	sender_id bigint [ not null ]
+	message_text text [ not null ]
+	message_status varchar(20) [ not null, default: 'sent', note: 'sent, delivered, read' ]
+	sent_at timestamptz [ not null, default: `now()` ]
+	delivered_at timestamptz
+	read_at timestamptz
+
+	Note: 'Messages cannot be edited or deleted. Status advances sent -> delivered -> read.'
+}
+
+Table conversations [headercolor: #175e7a] {
+	conversation_id bigint [ pk, increment, not null ]
+	shipper_id bigint [ not null ]
+	transporter_id bigint [ not null ]
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	indexes {
+		(shipper_id, transporter_id) [ unique ]
+	}
+
+	Note: 'One permanent conversation per shipper-transporter pair.'
+}
+
+Table settlements [headercolor: #175e7a] {
+	settlement_id bigint [ pk, increment, not null ]
+	booking_id bigint [ not null, unique ]
+	transporter_id bigint [ not null ]
+	settlement_amount numeric(12,2) [ not null ]
+	settlement_status varchar(20) [ not null, default: 'pending', note: 'pending, processing, successful, failed' ]
+	transaction_reference varchar(255)
+	retry_count integer [ not null, default: 0 ]
+	last_attempt_at timestamptz
+	next_retry_at timestamptz
+	last_error_message text
+	failure_type varchar(30)
+	destination_account_holder varchar(150) [ not null ]
+	destination_account_number text [ not null, note: 'Store encrypted at rest' ]
+	destination_ifsc_code varchar(11) [ not null ]
+	settled_at timestamptz
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	Note: 'Bank details are snapshotted from the approved bank account when settlement is created. Snapshot remains fixed for retries. Only when a payout has failed because of the account, a newly approved bank account replaces it.'
+}
+
+Table payments [headercolor: #175e7a] {
+	payment_id bigint [ pk, increment ]
+	booking_id bigint [ not null ]
+	payment_type varchar(20) [ not null, note: 'advance, final' ]
+	amount numeric(12,2) [ not null ]
+	payment_status varchar(20) [ not null, default: 'pending', note: 'pending, successful, failed, refunded' ]
+	transaction_reference varchar(255)
+	payment_method varchar(50)
+	paid_at timestamptz
+	refund_amount numeric(12,2)
+	refund_status varchar(20) [ note: 'pending, successful, failed' ]
+	refund_transaction_reference varchar(255)
+	refunded_at timestamptz
+	refund_reason text
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	indexes {
+		(booking_id, payment_type) [ unique ]
+	}
+
+	Note: 'One advance and one final payment record per booking. Refund lifecycle is tracked within the payment record.'
+}
+
+Table bookings [headercolor: #175e7a] {
+	booking_id bigint [ pk, increment, not null ]
+	shipper_id bigint [ not null ]
+	transporter_id bigint [ not null ]
+	load_id bigint [ unique ]
+	trip_id bigint [ unique ]
+	quotation_id bigint [ unique ]
+	route_offer_id bigint [ unique ]
+	booking_type varchar(20) [ not null, note: 'load, route' ]
+	vehicle_registration_number varchar(30) [ not null, note: 'Copied from the vehicle when the booking is created. A later vehicle change does not affect it.' ]
+	agreed_amount numeric(12,2) [ not null ]
+	advance_percentage_applied numeric(5,2) [ not null ]
+	shipper_commission_percentage_applied numeric(5,2) [ not null, note: 'Copied from platform_configurations when the booking is created. Later setting changes do not affect it.' ]
+	transporter_commission_percentage_applied numeric(5,2) [ not null, note: 'Copied from platform_configurations when the booking is created. Later setting changes do not affect it.' ]
+	advance_due_at timestamptz [ not null, note: '24 hours after the booking. An unpaid booking is cancelled after this time.' ]
+	booking_status varchar(30) [ not null, default: 'confirmed', note: 'confirmed, in_progress, delivered, cancelled' ]
+	cancellation_reason text [ note: 'Required when booking_status is cancelled' ]
+	cancelled_at timestamptz
+	cancelled_by bigint [ note: 'Shipper, transporter or admin. Null when the system cancels an unpaid booking.' ]
+	picked_up_at timestamptz
+	delivered_at timestamptz
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	Note: 'Exactly one source pair must be populated: load_id + quotation_id OR trip_id + route_offer_id. Source offer must be accepted. The referenced shipper and transporter must match the source records.'
+}
+
+Table route_offers [headercolor: #175e7a] {
+	route_offer_id bigint [ pk, increment ]
+	trip_id bigint [ not null ]
+	shipper_id bigint [ not null ]
+	offered_amount numeric(12,2) [ not null ]
+	offer_message text
+	goods_type varchar(100)
+	total_weight numeric(12,2)
+	weight_unit varchar(20)
+	pickup_address text
+	delivery_address text
+	pickup_date date
+	offer_status varchar(20) [ not null, default: 'pending', note: 'pending, accepted, rejected, withdrawn' ]
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	Note: 'Backend requires the goods, weight, address and pickup date fields before an offer is submitted. One pending offer per shipper per trip.'
+}
+
+Table trips [headercolor: #175e7a] {
+	trip_id bigint [ pk, increment, not null ]
+	transporter_id bigint [ not null ]
+	pickup_city varchar(100) [ not null ]
+	pickup_state varchar(100) [ not null ]
+	delivery_city varchar(100) [ not null ]
+	delivery_state varchar(100) [ not null ]
+	available_date date [ not null ]
+	available_capacity numeric(10,2) [ not null ]
+	capacity_unit varchar(20) [ not null ]
+	expected_rate numeric(12,2) [ not null ]
+	additional_notes text
+	trip_status varchar(20) [ not null, default: 'open', note: 'open, booked, completed, cancelled' ]
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+}
+
+Table load_quotations [headercolor: #175e7a] {
+	quotation_id bigint [ pk, increment ]
+	load_id bigint [ not null ]
+	transporter_id bigint [ not null ]
+	quotation_amount numeric(12,2) [ not null ]
+	quotation_message text
+	quotation_status varchar(20) [ not null, default: 'pending', note: 'pending, accepted, rejected, withdrawn' ]
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	Note: 'One pending quotation per transporter per load.'
+}
+
+Table loads [headercolor: #175e7a] {
+	load_id bigint [ pk, increment, not null ]
+	shipper_id bigint [ not null ]
+	load_title varchar(200) [ not null ]
+	goods_type varchar(100) [ not null ]
+	total_weight numeric(12,2) [ not null ]
+	weight_unit varchar(20) [ not null ]
+	required_vehicle_type varchar(100) [ note: 'Optional. Null means any vehicle type.' ]
+	description text
+	pickup_address text [ not null ]
+	pickup_city varchar(100) [ not null ]
+	pickup_state varchar(100) [ not null ]
+	pickup_pincode varchar(10) [ not null ]
+	pickup_date date [ not null ]
+	delivery_address text [ not null ]
+	delivery_city varchar(100) [ not null ]
+	delivery_state varchar(100) [ not null ]
+	delivery_pincode varchar(10) [ not null ]
+	expected_delivery_date date
+	expected_budget numeric(12,2)
+	additional_notes text
+	load_status varchar(20) [ not null, default: 'open', note: 'open, booked, in_transit, delivered, cancelled, expired (pickup date passed without a booking)' ]
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+}
+
+Table bank_accounts [headercolor: #175e7a] {
+	bank_account_id bigint [ pk, increment, not null ]
+	user_id bigint [ not null, unique ]
+	account_holder_name varchar(150) [ not null ]
+	account_number text [ not null, note: 'Store encrypted at rest' ]
+	ifsc_code varchar(11) [ not null ]
+	bank_name varchar(150) [ not null ]
+	verification_status varchar(20) [ not null, default: 'pending', note: 'pending, approved, rejected' ]
+	verified_at timestamptz
+	verified_by bigint
+	rejection_reason text
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+	branch_name varchar(255) [ not null ]
+}
+
+Table vehicles [headercolor: #175e7a] {
+	vehicle_id bigint [ pk, increment, not null ]
+	transporter_id bigint [ not null, unique ]
+	vehicle_type varchar(100) [ not null ]
+	registration_number varchar(30) [ not null, unique ]
+	vehicle_capacity numeric(10,2) [ not null ]
+	capacity_unit varchar(20) [ not null ]
+	vehicle_model varchar(100) [ not null ]
+	manufacturer varchar(100) [ not null ]
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+}
+
+Table transporter_profiles [headercolor: #175e7a] {
+	transporter_id bigint [ pk, not null ]
+	address text
+	city varchar(100)
+	state varchar(100)
+	pincode varchar(10)
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+}
+
+Table shipper_profiles [headercolor: #175e7a] {
+	shipper_id bigint [ pk, not null ]
+	business_name varchar(150) [ not null ]
+	business_registration_number varchar(100)
+	address text
+	city varchar(100)
+	state varchar(100)
+	pincode varchar(10)
+	created_at timestamptz [ default: `now()` ]
+	updated_at timestamptz [ default: `now()` ]
+}
+
+Table users [headercolor: #175e7a] {
+	user_id bigint [ pk, increment, not null ]
+	full_name varchar(100) [ not null ]
+	email varchar(255) [ not null, unique ]
+	phone_number varchar(15) [ not null, unique ]
+	password_hash text [ note: 'Null for a person who signed up with Google and has no password' ]
+	google_id varchar(255) [ unique, note: 'The sub value of the Google ID token. Null when Google sign-in is not used' ]
+	role varchar(20) [ not null, note: 'shipper, transporter, admin' ]
+	profile_photo_url text [ note: 'Optional, for all three roles' ]
+	account_status varchar(20) [ not null, default: 'active', note: 'active, inactive, suspended' ]
+	email_verified_at timestamptz [ note: 'Null until the sign-up OTP is confirmed' ]
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+}
+
+Table otp_codes [headercolor: #175e7a] {
+	otp_id bigint [ pk, increment, not null ]
+	user_id bigint [ not null ]
+	booking_id bigint [ note: 'Only for delivery_confirmation' ]
+	purpose varchar(30) [ not null, default: 'email_verification', note: 'email_verification, password_reset, delivery_confirmation' ]
+	code_hash text [ not null, note: 'Hash only. Never store the plain code or token.' ]
+	attempt_count integer [ not null, default: 0 ]
+	expires_at timestamptz [ not null ]
+	used_at timestamptz
+	created_at timestamptz [ not null, default: `now()` ]
+
+	indexes {
+		(user_id, purpose, created_at)
+		(booking_id, created_at)
+	}
+
+	Note: 'Email OTP codes, password reset tokens and delivery codes. Only the newest unused row per user and purpose is valid; for a delivery code, per booking. The delivery code belongs to the shipper of the booking. Resending creates a new row. Backend limits attempts and resends.'
+}
+
+Table user_sessions [headercolor: #175e7a] {
+	session_id bigint [ pk, increment, not null ]
+	user_id bigint [ not null ]
+	refresh_token_hash text [ not null, unique, note: 'Hash only. Never store the plain refresh token.' ]
+	expires_at timestamptz [ not null ]
+	revoked_at timestamptz [ note: 'Set at logout, password reset, suspension or when the token is replaced' ]
+	created_at timestamptz [ not null, default: `now()` ]
+
+	indexes {
+		user_id
+	}
+
+	Note: 'One row per refresh token. Using a refresh token revokes its row and creates a new one. Access tokens are not stored.'
+}
+
+Table booking_tracking_events [headercolor: #175e7a] {
+	tracking_event_id bigint [ pk, increment, not null ]
+	booking_id bigint [ not null ]
+	tracking_session_id bigint
+	event_type varchar(50) [ not null, note: 'tracking_started, reached_pickup, picked_up, tracking_paused, tracking_resumed, in_transit, reached_delivery, delivered, tracking_cancelled' ]
+	description text
+	latitude numeric(10,7)
+	longitude numeric(10,7)
+	created_by bigint
+	occurred_at timestamptz [ not null ]
+	created_at timestamptz [ not null, default: `now()` ]
+
+	indexes {
+		(booking_id, occurred_at)
+	}
+
+	Note: 'Stores booking tracking milestones and lifecycle events, not every GPS update. tracking_session_id may be null for events created before a tracking session exists.'
+}
+
+Table tracking_locations [headercolor: #175e7a] {
+	location_id bigint [ pk, increment, not null ]
+	tracking_session_id bigint [ not null ]
+	latitude numeric(10,7) [ not null ]
+	longitude numeric(10,7) [ not null ]
+	accuracy_meters numeric(8,2)
+	speed numeric(8,2) [ note: 'Meters per second' ]
+	heading numeric(6,2) [ note: 'Direction in degrees, 0 to 360' ]
+	recorded_at timestamptz [ not null ]
+	received_at timestamptz [ not null, default: `now()` ]
+
+	indexes {
+		(tracking_session_id, recorded_at)
+	}
+
+	Note: 'Stores GPS location history. Latitude must be between -90 and 90; longitude between -180 and 180. Accuracy and speed must not be negative; heading must be between 0 and 360.'
+}
+
+Table tracking_sessions [headercolor: #175e7a] {
+	tracking_session_id bigint [ pk, increment, not null ]
+	booking_id bigint [ not null, unique ]
+	tracking_status varchar(20) [ not null, default: 'waiting', note: 'waiting, active, paused, completed, cancelled' ]
+	started_at timestamptz
+	paused_at timestamptz
+	ended_at timestamptz
+	last_latitude numeric(10,7)
+	last_longitude numeric(10,7)
+	last_location_at timestamptz
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	Note: 'One tracking session per booking. Pause and resume the same session. Only one session is maintained for each booking.'
+}
+
+Table ai_feedback [headercolor: #175e7a] {
+	ai_feedback_id bigint [ pk, increment, not null ]
+	ai_message_id bigint [ not null ]
+	user_id bigint [ not null ]
+	rating integer [ not null, note: '1 to 5' ]
+	feedback_text text
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	indexes {
+		(ai_message_id, user_id) [ unique ]
+	}
+
+	Note: 'Stores user feedback on AI messages. Rating must be between 1 and 5. One feedback record per user per AI message.'
+}
+
+Table ai_action_requests [headercolor: #175e7a] {
+	ai_action_id bigint [ pk, increment, not null ]
+	ai_conversation_id bigint [ not null ]
+	ai_message_id bigint [ note: 'Assistant message that displayed the confirmation card' ]
+	requested_by bigint [ not null ]
+	confirmed_by bigint [ note: 'Must equal requested_by' ]
+	action_type varchar(100) [ not null, note: 'publish_load, publish_route, submit_quotation, submit_route_offer, accept_quotation, accept_route_offer' ]
+	action_parameters jsonb [ not null ]
+	confirmation_required boolean [ not null, default: true ]
+	action_status varchar(30) [ not null, default: 'pending_confirmation', note: 'pending_confirmation, confirmed, executing, completed, failed, cancelled, expired' ]
+	action_result jsonb
+	failure_reason text
+	idempotency_key varchar(150) [ not null, unique ]
+	confirmed_at timestamptz
+	executed_at timestamptz
+	expires_at timestamptz [ not null ]
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	indexes {
+		(ai_conversation_id, created_at)
+		(requested_by, action_status)
+	}
+
+	Note: 'Tracks AI-requested business actions, user approval and execution results. Backend must validate permissions and business rules before execution. requested_by must own the conversation. action_parameters cannot change after confirmation.'
+}
+
+Table ai_messages [headercolor: #175e7a] {
+	ai_message_id bigint [ pk, increment, not null ]
+	ai_conversation_id bigint [ not null ]
+	sender_type varchar(20) [ not null, note: 'user, assistant, tool' ]
+	message_content text [ note: 'Null only when an assistant message contains tool calls and no text' ]
+	tool_name varchar(100)
+	tool_call_id varchar(150)
+	metadata jsonb
+	model_provider varchar(50)
+	model_name varchar(100)
+	input_tokens integer
+	output_tokens integer
+	created_at timestamptz [ not null, default: `now()` ]
+
+	indexes {
+		(ai_conversation_id, created_at)
+		(ai_conversation_id, tool_call_id) [ unique ]
+	}
+
+	Note: 'Stores user messages, AI responses and tool results. Tool calls made by the assistant are stored in metadata as a list of id, name and arguments. tool_name and tool_call_id are filled only on tool result rows.'
+}
+
+Table ai_conversations [headercolor: #175e7a] {
+	ai_conversation_id bigint [ pk, increment, not null ]
+	user_id bigint [ not null ]
+	title varchar(200)
+	conversation_status varchar(20) [ not null, default: 'active', note: 'active, archived' ]
+	created_at timestamptz [ not null, default: `now()` ]
+	updated_at timestamptz [ not null, default: `now()` ]
+
+	indexes {
+		(user_id, updated_at)
+	}
+
+	Note: 'Stores AI chat sessions for each authenticated SmartLoad user. AI conversations are separate from shipper-transporter conversations.'
+}
+
+Ref fk_platform_configurations_updated_by_users {
+	platform_configurations.updated_by > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_notifications_user_id_users {
+	notifications.user_id > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_otp_codes_user_id_users {
+	otp_codes.user_id > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_otp_codes_booking_id_bookings {
+	otp_codes.booking_id > bookings.booking_id [ delete: no action, update: no action ]
+}
+
+Ref fk_user_sessions_user_id_users {
+	user_sessions.user_id > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_verifications_reviewed_by_users {
+	verifications.reviewed_by > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_verifications_user_id_users {
+	users.user_id - verifications.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_messages_sender_id_users {
+	messages.sender_id > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_bookings_cancelled_by_users {
+	bookings.cancelled_by > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_bank_accounts_verified_by_users {
+	bank_accounts.verified_by > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_bank_accounts_user_id_users {
+	users.user_id - bank_accounts.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_transporter_profiles_transporter_id_users {
+	users.user_id - transporter_profiles.transporter_id [ delete: no action, update: no action ]
+}
+
+Ref fk_shipper_profiles_shipper_id_users {
+	users.user_id - shipper_profiles.shipper_id [ delete: no action, update: no action ]
+}
+
+Ref fk_vehicles_transporter_id_transporter_profiles {
+	transporter_profiles.transporter_id - vehicles.transporter_id [ delete: no action, update: no action ]
+}
+
+Ref fk_loads_shipper_id_shipper_profiles {
+	loads.shipper_id > shipper_profiles.shipper_id [ delete: no action, update: no action ]
+}
+
+Ref fk_load_quotations_load_id_loads {
+	load_quotations.load_id > loads.load_id [ delete: no action, update: no action ]
+}
+
+Ref fk_load_quotations_transporter_id_transporter_profiles {
+	load_quotations.transporter_id > transporter_profiles.transporter_id [ delete: no action, update: no action ]
+}
+
+Ref fk_trips_transporter_id_transporter_profiles {
+	trips.transporter_id > transporter_profiles.transporter_id [ delete: no action, update: no action ]
+}
+
+Ref fk_route_offers_trip_id_trips {
+	route_offers.trip_id > trips.trip_id [ delete: no action, update: no action ]
+}
+
+Ref fk_route_offers_shipper_id_shipper_profiles {
+	route_offers.shipper_id > shipper_profiles.shipper_id [ delete: no action, update: no action ]
+}
+
+Ref fk_bookings_shipper_id_shipper_profiles {
+	bookings.shipper_id > shipper_profiles.shipper_id [ delete: no action, update: no action ]
+}
+
+Ref fk_bookings_transporter_id_transporter_profiles {
+	bookings.transporter_id > transporter_profiles.transporter_id [ delete: no action, update: no action ]
+}
+
+Ref fk_bookings_load_id_loads {
+	loads.load_id - bookings.load_id [ delete: no action, update: no action ]
+}
+
+Ref fk_bookings_trip_id_trips {
+	trips.trip_id - bookings.trip_id [ delete: no action, update: no action ]
+}
+
+Ref fk_bookings_quotation_id_load_quotations {
+	load_quotations.quotation_id - bookings.quotation_id [ delete: no action, update: no action ]
+}
+
+Ref fk_bookings_route_offer_id_route_offers {
+	route_offers.route_offer_id - bookings.route_offer_id [ delete: no action, update: no action ]
+}
+
+Ref fk_payments_booking_id_bookings {
+	payments.booking_id > bookings.booking_id [ delete: no action, update: no action ]
+}
+
+Ref fk_settlements_booking_id_bookings {
+	bookings.booking_id - settlements.booking_id [ delete: no action, update: no action ]
+}
+
+Ref fk_settlements_transporter_id_transporter_profiles {
+	settlements.transporter_id > transporter_profiles.transporter_id [ delete: no action, update: no action ]
+}
+
+Ref fk_conversations_shipper_id_shipper_profiles {
+	conversations.shipper_id > shipper_profiles.shipper_id [ delete: no action, update: no action ]
+}
+
+Ref fk_conversations_transporter_id_transporter_profiles {
+	conversations.transporter_id > transporter_profiles.transporter_id [ delete: no action, update: no action ]
+}
+
+Ref fk_messages_conversation_id_conversations {
+	messages.conversation_id > conversations.conversation_id [ delete: no action, update: no action ]
+}
+
+Ref fk_documents_verification_id_verifications {
+	documents.verification_id > verifications.verification_id [ delete: no action, update: no action ]
+}
+
+Ref fk_tracking_sessions_booking_id_bookings {
+	bookings.booking_id - tracking_sessions.booking_id [ delete: no action, update: no action ]
+}
+
+Ref fk_tracking_locations_tracking_session_id_tracking_sessions {
+	tracking_locations.tracking_session_id > tracking_sessions.tracking_session_id [ delete: no action, update: no action ]
+}
+
+Ref fk_booking_tracking_events_booking_id_bookings {
+	booking_tracking_events.booking_id > bookings.booking_id [ delete: no action, update: no action ]
+}
+
+Ref fk_booking_tracking_events_tracking_session_id_tracking_sessions {
+	booking_tracking_events.tracking_session_id > tracking_sessions.tracking_session_id [ delete: no action, update: no action ]
+}
+
+Ref fk_booking_tracking_events_created_by_users {
+	booking_tracking_events.created_by > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_ai_conversations_user_id_users {
+	ai_conversations.user_id > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_ai_messages_ai_conversation_id_ai_conversations {
+	ai_messages.ai_conversation_id > ai_conversations.ai_conversation_id [ delete: no action, update: no action ]
+}
+
+Ref fk_ai_action_requests_ai_conversation_id_ai_conversations {
+	ai_action_requests.ai_conversation_id > ai_conversations.ai_conversation_id [ delete: no action, update: no action ]
+}
+
+Ref fk_ai_action_requests_requested_by_users {
+	ai_action_requests.requested_by > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_ai_action_requests_confirmed_by_users {
+	ai_action_requests.confirmed_by > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_ai_feedback_ai_message_id_ai_messages {
+	ai_feedback.ai_message_id > ai_messages.ai_message_id [ delete: no action, update: no action ]
+}
+
+Ref fk_ai_feedback_user_id_users {
+	ai_feedback.user_id > users.user_id [ delete: no action, update: no action ]
+}
+
+Ref fk_ai_action_requests_ai_message_id_ai_messages {
+	ai_action_requests.ai_message_id > ai_messages.ai_message_id [ delete: no action, update: no action ]
+}

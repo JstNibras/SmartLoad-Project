@@ -1,0 +1,3863 @@
+openapi: 3.0.3
+info:
+  title: SmartLoad API
+  version: 1.1.0
+  description: |
+    REST API of SmartLoad, an Indian freight marketplace that connects shippers and
+    transporters. It covers accounts, verification, loads, return routes, bookings,
+    live tracking, payments, messages, Admin work and the AI Assistant.
+    Based on the database code smartload-database-v7.dbml (27 tables).
+
+    **Roles**
+    - shipper and transporter register themselves. The developer adds Admin accounts;
+      Admin uses the same login as everyone else.
+    - "Verified" in an Access line means that verificationStatus is approved and that no
+      required document is rejected, sent back or expired. Otherwise the answer is 403 with
+      VERIFICATION_REQUIRED or DOCUMENT_REQUIRED. Bookings already made continue.
+    - Phone numbers are shown only to the two people in a booking and to Admin.
+
+    **Trip and journey**
+    - A trip (/trips, tripId, table trips) is a return route that a transporter publishes.
+    - A journey is the transport after a booking is confirmed. Its routes are under
+      /bookings/{bookingId}/tracking.
+
+    **Conventions**
+    - Currency is INR. Dates are YYYY-MM-DD. Times are ISO 8601 in UTC.
+    - Send the access token as "Authorization: Bearer <token>". It works for
+      15 minutes. The refresh token works for 30 days, and only to get new tokens and to log out.
+    - Lists return items and pagination. All errors use the schema Error.
+    - While maintenance mode is on, requests from people who are not Admin get 503 with
+      MAINTENANCE, except login, GET /platform/maintenance, health checks and webhooks.
+    - Error codes: VALIDATION_ERROR, UNAUTHORIZED, TOKEN_EXPIRED, FORBIDDEN, NOT_FOUND, CONFLICT,
+      EMAIL_NOT_VERIFIED, INVALID_CODE, CODE_EXPIRED, ACCOUNT_SUSPENDED, ACCOUNT_INACTIVE,
+      VERIFICATION_REQUIRED, DOCUMENT_REQUIRED, VEHICLE_REQUIRED, BANK_ACCOUNT_REQUIRED,
+      VEHICLE_NOT_FREE, ADVANCE_NOT_PAID, FINAL_PAYMENT_DUE, TRACKING_NOT_ACTIVE, ACTION_EXPIRED,
+      RATE_LIMITED, AI_UNAVAILABLE, MAINTENANCE.
+
+    **Business rules**
+    - A load and a return route can each have only one booking.
+    - A transporter has one pending quotation per load; a shipper has one pending offer
+      per return route.
+    - Accepting a quotation or offer and creating its booking is one transaction.
+    - SmartLoad takes a commission from both sides, now 2.5% each. The shipper's is added to
+      the final payment, and the transporter's is taken from the payout. Both percentages are
+      saved on the booking when it is made.
+    - The advance must be paid within 24 hours and before pickup. An unpaid booking is
+      cancelled by the system.
+    - A vehicle cannot have two bookings on overlapping dates.
+    - Delivery is confirmed with a code that the receiver tells the transporter.
+    - A booking cannot be cancelled after pickup. A cancelled booking does not open its
+      load or return route again.
+    - One advance and one final payment per booking. One settlement per booking, only
+      after the final payment succeeds.
+    - The AI Assistant changes nothing until the person presses Confirm.
+
+    **Still to be decided**
+    - Payment and payout provider. Their webhook fields and signature header depend on it.
+
+    **Not in this file**
+    - Live updates use Socket.IO. Its events are not part of a REST description.
+servers:
+  - url: http://localhost:5000/api/v1
+    description: Local development
+  - url: https://api.smartload.example/api/v1
+    description: Replace with deployed API host
+tags:
+  - name: Authentication
+    description: Sign-up, email code, login, Google and password for all roles
+  - name: Profiles
+    description: Account, profile, picture and home page
+  - name: Verification
+    description: Documents of shippers and transporters
+  - name: Vehicles
+    description: One vehicle for each transporter
+  - name: Bank Accounts
+    description: One account for each user
+  - name: Admin
+    description: User management, verification review, bank account review and settings. Loads, routes, bookings, payments and settlements use the shared routes, which show Admin all records.
+  - name: Loads
+    description: Loads published by shippers
+  - name: Load Quotations
+    description: Prices sent by transporters for a load
+  - name: Return Routes
+    description: Empty return trips published by transporters
+  - name: Route Offers
+    description: Prices sent by shippers for a return route
+  - name: Bookings
+    description: Confirmed agreements
+  - name: Live Tracking
+    description: 'The journey after a booking: location and steps'
+  - name: Payments
+    description: Advance and final payments, with refunds
+  - name: Settlements
+    description: Payouts to transporters
+  - name: Conversations
+    description: Messages between a shipper and a transporter
+  - name: Notifications
+    description: In-app notifications
+  - name: AI Assistant
+    description: Chat assistant with tools for each role
+  - name: Platform
+    description: Fees, maintenance and health
+security:
+  - bearerAuth: []
+paths:
+  /auth/register:
+    post:
+      tags: [Authentication]
+      summary: Register a shipper or transporter
+      operationId: register
+      description: Creates the account and its shipper or transporter profile, and emails a 6-digit code that is valid for 10 minutes. No tokens are issued until the code is confirmed. There is no public registration for Admin.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RegisterRequest'}
+            example:
+              fullName: Anil Kumar
+              email: anil@example.com
+              phoneNumber: '9876543210'
+              password: StrongPassword123!
+              role: shipper
+              businessName: Kumar Traders
+      responses:
+        '201':
+          description: Account created and code sent
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Email or phone number already registered
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /auth/verify-email:
+    post:
+      tags: [Authentication]
+      summary: Confirm the 6-digit email code
+      operationId: verifyEmail
+      description: For all roles. Only the newest unused code is valid. A correct code confirms the email address and signs the person in. Wrong attempts are counted and limited.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code]
+              properties:
+                email: {type: string, format: email, maxLength: 255, example: anil@example.com}
+                code: {type: string, pattern: '^[0-9]{6}$', example: '482913'}
+      responses:
+        '200':
+          description: Email confirmed and signed in
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AuthResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /auth/resend-code:
+    post:
+      tags: [Authentication]
+      summary: Send a new email code
+      operationId: resendCode
+      description: Sends a new code; the older one stops working. The answer is the same whether or not the account exists.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties: {email: {type: string, format: email, maxLength: 255, example: anil@example.com}}
+      responses:
+        '202':
+          description: If the account is waiting for a code, a new one is sent
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /auth/login:
+    post:
+      tags: [Authentication]
+      summary: Log in using email and password
+      operationId: login
+      description: One login for shipper, transporter and Admin; the app opens the right home page from user.role. When the email is not confirmed, the answer is 403 with EMAIL_NOT_VERIFIED. A suspended or inactive account gets 403 with ACCOUNT_SUSPENDED or ACCOUNT_INACTIVE.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties: {email: {type: string, format: email, maxLength: 255, example: anil@example.com}, password: {type: string, format: password}}
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AuthResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /auth/google:
+    post:
+      tags: [Authentication]
+      summary: Sign in or start sign-up with Google
+      operationId: googleSignIn
+      description: Send the ID token that the Google button gives to the web app. The backend checks its signature, aud, iss and exp, and finds the person by the Google "sub" value, never by email. A known person is signed in. For a new person the answer is signup_required, and no account is created yet.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idToken]
+              properties: {idToken: {type: string}}
+      responses:
+        '200':
+          description: Signed in, or more details are needed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GoogleAuthResult'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The email already belongs to an account that does not use Google. The person logs in with the password.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /auth/google/register:
+    post:
+      tags: [Authentication]
+      summary: Finish sign-up with Google
+      operationId: googleRegister
+      description: 'Creates a shipper or transporter account without a password. The email is confirmed at once only when Google vouches for it: an address ending in @gmail.com, or email_verified is true and hd is present. For any other address a 6-digit code is sent. A password can be added later through POST /auth/forgot-password.'
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GoogleRegisterRequest'}
+            example:
+              signupToken: eyJhbGciOi...
+              role: transporter
+              phoneNumber: '9876543210'
+      responses:
+        '201':
+          description: Account created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GoogleRegisterResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Email, phone number or Google account already registered
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /auth/refresh:
+    post:
+      tags: [Authentication]
+      summary: Get a new access token with the refresh token
+      operationId: refreshToken
+      description: Call it when a request answers 401 with TOKEN_EXPIRED, then repeat that request. It returns a new access token and a new refresh token, and the old refresh token stops working. When the refresh token has expired or was revoked too, the answer is 401 and the person logs in again.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties: {refreshToken: {type: string}}
+      responses:
+        '200':
+          description: New tokens issued
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /auth/logout:
+    post:
+      tags: [Authentication]
+      summary: Log out current session
+      operationId: logout
+      description: |-
+        Access: Any signed-in user.
+        Revokes the refresh token of this session.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties: {refreshToken: {type: string}}
+      responses:
+        '200':
+          description: Logged out
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /auth/forgot-password:
+    post:
+      tags: [Authentication]
+      summary: Request password reset email
+      operationId: forgotPassword
+      description: For all roles. Emails a link with a time-limited token that works once. The answer is the same whether or not the account exists.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties: {email: {type: string, format: email, maxLength: 255, example: anil@example.com}}
+      responses:
+        '202':
+          description: If the account exists, a reset email will be sent
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /auth/reset-password:
+    post:
+      tags: [Authentication]
+      summary: Reset password using emailed token
+      operationId: resetPassword
+      description: For all roles. All other sessions of the account are signed out.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, newPassword]
+              properties: {token: {type: string}, newPassword: {type: string, format: password, minLength: 8}}
+      responses:
+        '200':
+          description: Password reset successful
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /auth/change-password:
+    post:
+      tags: [Authentication]
+      summary: Change password while signed in
+      operationId: changePassword
+      description: |-
+        Access: Any signed-in user.
+        A person who signed up with Google and has no password uses POST /auth/forgot-password instead.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, newPassword]
+              properties: {currentPassword: {type: string, format: password}, newPassword: {type: string, format: password, minLength: 8}}
+      responses:
+        '200':
+          description: Password changed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /users/me:
+    get:
+      tags: [Profiles]
+      summary: Get current authenticated user
+      operationId: getMe
+      description: 'Access: Any signed-in user.'
+      responses:
+        '200':
+          description: Current user
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    patch:
+      tags: [Profiles]
+      summary: Update current user's editable account fields
+      operationId: updateMe
+      description: |-
+        Access: Any signed-in user.
+        Email, role and account status cannot be changed here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: {fullName: {type: string, maxLength: 100, example: Anil Kumar}, phoneNumber: {type: string, maxLength: 15, example: '9876543210'}}
+              minProperties: 1
+      responses:
+        '200':
+          description: Updated user
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Phone number already registered
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /users/me/photo:
+    put:
+      tags: [Profiles]
+      summary: Set or replace the profile picture
+      operationId: setProfilePhoto
+      description: |-
+        Access: Any signed-in user.
+        The app sends the cropped picture. JPG or PNG up to 5 MB. Stored apart from the private verification documents.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties: {file: {type: string, format: binary}}
+      responses:
+        '200':
+          description: Picture saved
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [Profiles]
+      summary: Remove the profile picture
+      operationId: removeProfilePhoto
+      description: |-
+        Access: Any signed-in user.
+        People see initials instead.
+      responses:
+        '200':
+          description: Picture removed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /users/me/dashboard:
+    get:
+      tags: [Profiles]
+      summary: Get the numbers for the home page
+      operationId: getDashboard
+      description: 'Access: Shipper, Transporter.'
+      responses:
+        '200':
+          description: Home page numbers
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Dashboard'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /users/me/history-summary:
+    get:
+      tags: [Profiles]
+      summary: Get the yearly totals for the history page
+      operationId: getHistorySummary
+      description: |-
+        Access: Shipper, Transporter.
+        The history list itself comes from GET /bookings with status=delivered,cancelled.
+      parameters:
+        - {in: query, name: year, schema: {type: integer}, description: Default is the current year}
+      responses:
+        '200':
+          description: Yearly totals
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HistorySummary'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /profiles/shipper:
+    get:
+      tags: [Profiles]
+      summary: Get current shipper profile
+      operationId: getShipperProfile
+      description: 'Access: Shipper.'
+      responses:
+        '200':
+          description: Shipper profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShipperProfile'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    put:
+      tags: [Profiles]
+      summary: Update current shipper profile
+      operationId: saveShipperProfile
+      description: |-
+        Access: Shipper.
+        Saves all fields of the profile.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ShipperProfileInput'}
+      responses:
+        '200':
+          description: Profile saved
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShipperProfile'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /profiles/transporter:
+    get:
+      tags: [Profiles]
+      summary: Get current transporter profile
+      operationId: getTransporterProfile
+      description: 'Access: Transporter.'
+      responses:
+        '200':
+          description: Transporter profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TransporterProfile'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    put:
+      tags: [Profiles]
+      summary: Update current transporter profile
+      operationId: saveTransporterProfile
+      description: |-
+        Access: Transporter.
+        Saves all fields of the profile.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TransporterProfileInput'}
+      responses:
+        '200':
+          description: Profile saved
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TransporterProfile'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /verifications/me:
+    get:
+      tags: [Verification]
+      summary: Get current user's verification status and documents
+      operationId: getMyVerification
+      description: |-
+        Access: Shipper, Transporter.
+        Returns 404 until the first document is uploaded.
+      responses:
+        '200':
+          description: Verification record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Verification'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Verification]
+      summary: Submit verification for review
+      operationId: submitVerification
+      description: |-
+        Access: Shipper, Transporter.
+        Allowed when every required document is uploaded. Sending again after a rejection or a request to resubmit updates the same record and sets it back to pending.
+      responses:
+        '202':
+          description: Verification submitted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Verification'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Required documents are missing or verification cannot be submitted now
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /verifications/me/documents:
+    post:
+      tags: [Verification]
+      summary: Upload or replace a verification document
+      operationId: uploadVerificationDocument
+      description: |-
+        Access: Shipper, Transporter.
+        PDF, JPG or PNG up to 5 MB. The first upload creates the verification record. One current document is kept for each type, so sending the same documentType again replaces it, sets it to pending and clears its rejectionReason.
+
+        Shipper: government_id, business_registration. Transporter: government_id, driving_licence, vehicle_rc, insurance; fitness_certificate and permit only when the vehicle needs them.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [documentType, file]
+              properties:
+                documentType: {type: string, enum: [government_id, business_registration, driving_licence, vehicle_rc, insurance, fitness_certificate, permit]}
+                expiryDate: {type: string, format: date, description: Required for insurance and permit}
+                file: {type: string, format: binary}
+      responses:
+        '201':
+          description: Document uploaded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Document'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /documents/{documentId}/file:
+    parameters:
+      - {$ref: '#/components/parameters/DocumentId'}
+    get:
+      tags: [Verification]
+      summary: Get a private link to a document
+      operationId: getDocumentFile
+      description: |-
+        Access: Owner of the document, Admin.
+        Files are never public. The link works for a short time and each request is written to the server log.
+      responses:
+        '200':
+          description: Short-lived link
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FileLink'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /vehicles/me:
+    get:
+      tags: [Vehicles]
+      summary: Get current transporter vehicle
+      operationId: getMyVehicle
+      description: |-
+        Access: Transporter.
+        Each transporter has at most one vehicle.
+      responses:
+        '200':
+          description: Current vehicle
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Vehicle'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Vehicles]
+      summary: Create or update current vehicle details
+      operationId: saveMyVehicle
+      description: |-
+        Access: Transporter.
+        The registration number must be unique on SmartLoad. When an approved transporter changes the vehicle, the vehicle RC and insurance must be verified again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VehicleInput'}
+      responses:
+        '200':
+          description: Vehicle saved
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Vehicle'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Registration number already exists
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /bank-accounts/me:
+    get:
+      tags: [Bank Accounts]
+      summary: Get current user's bank account
+      operationId: getMyBankAccount
+      description: |-
+        Access: Shipper, Transporter.
+        The full account number is never returned.
+      responses:
+        '200':
+          description: Bank account with masked account number
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BankAccount'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Bank Accounts]
+      summary: Create or update bank account
+      operationId: saveMyBankAccount
+      description: |-
+        Access: Shipper, Transporter.
+        One account for each user. Every change sets the verification back to pending. After a payout failed because of the account, a new approved account receives that payout.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BankAccountInput'}
+      responses:
+        '200':
+          description: Bank account submitted for verification
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BankAccount'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /admin/dashboard:
+    get:
+      tags: [Admin]
+      summary: Get the numbers for the overview page
+      operationId: getAdminDashboard
+      description: 'Access: Admin.'
+      responses:
+        '200':
+          description: Overview numbers
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminDashboard'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /admin/users:
+    get:
+      tags: [Admin]
+      summary: Search and list users
+      operationId: listUsers
+      description: |-
+        Access: Admin.
+        Use role=transporter for the transporter list and role=shipper for the shipper list.
+      parameters:
+        - {in: query, name: role, schema: {type: string, enum: [shipper, transporter, admin]}}
+        - {in: query, name: accountStatus, schema: {type: string, enum: [active, inactive, suspended]}}
+        - {in: query, name: verificationStatus, schema: {type: string, enum: [pending, approved, rejected, resubmission_required]}}
+        - {in: query, name: search, schema: {type: string, maxLength: 100}, description: 'Name, business name, email, mobile or vehicle number'}
+        - {in: query, name: sort, schema: {type: string, enum: [newest, name], default: newest}}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Users
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserList'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /admin/users/{userId}:
+    parameters:
+      - {$ref: '#/components/parameters/UserId'}
+    get:
+      tags: [Admin]
+      summary: Get a shipper or transporter account
+      operationId: getUserDetails
+      description: |-
+        Access: Admin.
+        Profile, vehicle, documents, bank account and activity counts on one page.
+      responses:
+        '200':
+          description: Account details
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminUserDetails'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /admin/users/{userId}/status:
+    parameters:
+      - {$ref: '#/components/parameters/UserId'}
+    patch:
+      tags: [Admin]
+      summary: Suspend or reactivate an account
+      operationId: updateUserStatus
+      description: |-
+        Access: Admin.
+        A suspended or inactive person cannot log in, and existing sessions stop.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AccountStatusRequest'}
+      responses:
+        '200':
+          description: User status updated
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /admin/verifications:
+    get:
+      tags: [Admin]
+      summary: List verification submissions for review
+      operationId: listVerifications
+      description: |-
+        Access: Admin.
+        Oldest submission first. Verifications that were not submitted yet are left out.
+      parameters:
+        - in: query
+          name: status
+          description: One or more values, separated by commas
+          style: form
+          explode: false
+          schema: {type: array, items: {type: string, enum: [pending, approved, rejected, resubmission_required]}}
+        - {in: query, name: role, schema: {type: string, enum: [shipper, transporter]}}
+        - {in: query, name: search, schema: {type: string, maxLength: 100}, description: Name or business name}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Verification queue
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VerificationList'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /admin/verifications/{verificationId}:
+    parameters:
+      - {$ref: '#/components/parameters/VerificationId'}
+    get:
+      tags: [Admin]
+      summary: Get one verification with its documents
+      operationId: getVerification
+      description: |-
+        Access: Admin.
+        Open a file through GET /documents/{documentId}/file.
+      responses:
+        '200':
+          description: Verification
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VerificationRow'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /admin/verifications/{verificationId}/decision:
+    parameters:
+      - {$ref: '#/components/parameters/VerificationId'}
+    post:
+      tags: [Admin]
+      summary: Approve or reject a document or the whole verification
+      operationId: decideVerification
+      description: |-
+        Access: Admin.
+        With documentId, one document is decided: approve, reject, or request_resubmission to ask for a new scan. The reason is saved on that document, so every document can have a different one. Without documentId, the whole verification is decided.
+
+        Decide the documents first. The whole verification can be approved only when every required document is approved. The user is notified.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VerificationDecisionRequest'}
+      responses:
+        '200':
+          description: Review decision recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Verification'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A required document is not approved, or this was already decided
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /admin/bank-accounts:
+    get:
+      tags: [Admin]
+      summary: List bank accounts for review
+      operationId: listBankAccounts
+      description: 'Access: Admin.'
+      parameters:
+        - in: query
+          name: status
+          description: One or more values, separated by commas
+          style: form
+          explode: false
+          schema: {type: array, items: {type: string, enum: [pending, approved, rejected]}}
+        - {in: query, name: search, schema: {type: string, maxLength: 100}, description: Name or business name}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Bank accounts
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BankAccountList'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /admin/bank-accounts/{bankAccountId}/decision:
+    parameters:
+      - {$ref: '#/components/parameters/BankAccountId'}
+    post:
+      tags: [Admin]
+      summary: Approve or reject bank account
+      operationId: decideBankAccount
+      description: 'Access: Admin.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BankAccountDecisionRequest'}
+      responses:
+        '200':
+          description: Bank account review updated
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BankAccount'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: This account was already decided
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /admin/configurations:
+    get:
+      tags: [Admin]
+      summary: List platform configuration settings
+      operationId: listConfigurations
+      description: 'Access: Admin.'
+      responses:
+        '200':
+          description: Configuration values
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/PlatformConfiguration'}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    put:
+      tags: [Admin]
+      summary: Update a platform setting
+      operationId: updateConfiguration
+      description: |-
+        Access: Admin.
+        New percentages apply to new bookings only. Maintenance mode is changed through PUT /platform/maintenance.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PlatformConfigurationUpdate'}
+      responses:
+        '200':
+          description: Configuration updated
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PlatformConfiguration'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /loads:
+    get:
+      tags: [Loads]
+      summary: Browse and search loads
+      operationId: listLoads
+      description: |-
+        Access: Any signed-in user.
+        Transporter: open loads. Shipper: own loads. Admin: all loads.
+      parameters:
+        - {in: query, name: pickupCity, schema: {type: string}}
+        - {in: query, name: pickupState, schema: {type: string}}
+        - {in: query, name: deliveryCity, schema: {type: string}}
+        - {in: query, name: deliveryState, schema: {type: string}}
+        - {in: query, name: pickupDateFrom, schema: {type: string, format: date}}
+        - {in: query, name: pickupDateTo, schema: {type: string, format: date}}
+        - {in: query, name: goodsType, schema: {type: string}}
+        - in: query
+          name: fitsMyVehicle
+          schema: {type: boolean, default: false}
+          description: Transporter only. Leaves out loads that are heavier than the vehicle can carry. Kg and tonnes are converted first.
+        - in: query
+          name: status
+          description: One or more values, separated by commas
+          style: form
+          explode: false
+          schema: {type: array, items: {type: string, enum: [open, booked, in_transit, delivered, cancelled, expired]}}
+        - {in: query, name: search, schema: {type: string, maxLength: 100}, description: 'Title, goods or city; for Admin also the shipper'}
+        - {in: query, name: sort, schema: {type: string, enum: [pickup_date, newest, budget_high], default: pickup_date}}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Paginated loads
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoadList'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Loads]
+      summary: Publish a load
+      operationId: createLoad
+      description: |-
+        Access: Verified Shipper.
+        The load is open as soon as it is saved. When the pickup date passes without a booking it becomes expired. A shipper with an unpaid final payment gets 403 with FINAL_PAYMENT_DUE.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoadInput'}
+      responses:
+        '201':
+          description: Load published
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Load'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /loads/{loadId}:
+    parameters:
+      - {$ref: '#/components/parameters/LoadId'}
+    get:
+      tags: [Loads]
+      summary: Get load details
+      operationId: getLoad
+      description: |-
+        Access: Transporter, owner Shipper, Admin.
+        A transporter sees open loads and loads they have quoted or carried.
+      responses:
+        '200':
+          description: Load details
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Load'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Loads]
+      summary: Edit a load before a quotation is accepted
+      operationId: updateLoad
+      description: |-
+        Access: Owner Shipper, Admin.
+        Quotations already sent do not change. The transporters who sent them are notified.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoadUpdate'}
+      responses:
+        '200':
+          description: Updated load
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Load'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Load is already booked or cannot be edited
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+    delete:
+      tags: [Loads]
+      summary: Cancel an unbooked load
+      operationId: cancelLoad
+      description: |-
+        Access: Owner Shipper, Admin.
+        The record stays with status cancelled, and pending quotations are rejected. A booked load follows the booking cancellation rules.
+      responses:
+        '200':
+          description: Load cancelled
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Load'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Load already has a booking
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /loads/{loadId}/quotations:
+    parameters:
+      - {$ref: '#/components/parameters/LoadId'}
+    get:
+      tags: [Load Quotations]
+      summary: List and compare quotations for a load
+      operationId: listLoadQuotations
+      description: |-
+        Access: Owner Shipper, Transporter, Admin.
+        The owner and Admin see all quotations with transporter and vehicle. A transporter sees only their own.
+      parameters:
+        - in: query
+          name: status
+          description: One or more values, separated by commas
+          style: form
+          explode: false
+          schema: {type: array, items: {type: string, enum: [pending, accepted, rejected, withdrawn]}}
+        - {in: query, name: sort, schema: {type: string, enum: [amount_low, amount_high, newest], default: amount_low}}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Quotations
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoadQuotationList'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Load Quotations]
+      summary: Submit a quotation for a load
+      operationId: submitQuotation
+      description: |-
+        Access: Verified Transporter with a vehicle.
+        The bank account must be approved first; otherwise the answer is 403 with BANK_ACCOUNT_REQUIRED. One pending quotation for each transporter and load. A sent quotation cannot be edited. To change a price, withdraw the quotation and send a new one while the load is open.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoadQuotationInput'}
+      responses:
+        '201':
+          description: Quotation submitted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoadQuotation'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Load is not open, the goods are heavier than the vehicle can carry, or a pending quotation already exists
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /quotations:
+    get:
+      tags: [Load Quotations]
+      summary: List my quotations
+      operationId: listQuotations
+      description: |-
+        Access: Any signed-in user.
+        Transporter: quotations sent. Shipper: quotations received on own loads. Admin: all.
+      parameters:
+        - in: query
+          name: status
+          description: One or more values, separated by commas
+          style: form
+          explode: false
+          schema: {type: array, items: {type: string, enum: [pending, accepted, rejected, withdrawn]}}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Quotations
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoadQuotationList'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /quotations/{quotationId}:
+    parameters:
+      - {$ref: '#/components/parameters/QuotationId'}
+    get:
+      tags: [Load Quotations]
+      summary: Get quotation details
+      operationId: getQuotation
+      description: 'Access: Transporter who sent it, owner Shipper of the load, Admin.'
+      responses:
+        '200':
+          description: Quotation
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoadQuotation'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /quotations/{quotationId}/withdraw:
+    parameters:
+      - {$ref: '#/components/parameters/QuotationId'}
+    post:
+      tags: [Load Quotations]
+      summary: Withdraw own pending quotation
+      operationId: withdrawQuotation
+      description: 'Access: Transporter who sent it.'
+      responses:
+        '200':
+          description: Quotation withdrawn
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoadQuotation'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Quotation is no longer pending
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /quotations/{quotationId}/decision:
+    parameters:
+      - {$ref: '#/components/parameters/QuotationId'}
+    post:
+      tags: [Load Quotations]
+      summary: Accept or reject a quotation
+      operationId: decideQuotation
+      description: |-
+        Access: Owner Shipper of the load, Admin.
+        Accepting does all of this in one transaction: accepts this quotation, rejects the other pending ones, sets the load to booked, creates one booking and creates its tracking session with status waiting. The booking keeps the percentages and the vehicle number of that moment.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DecisionRequest'}
+      responses:
+        '200':
+          description: Decision applied
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/QuotationDecisionResult'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Another quotation was accepted or this quotation is no longer pending, or the vehicle already has a booking on these dates
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /trips:
+    get:
+      tags: [Return Routes]
+      summary: Browse and search return routes
+      operationId: listTrips
+      description: |-
+        Access: Any signed-in user.
+        Shipper: open routes. Transporter: own routes. Admin: all routes.
+      parameters:
+        - {in: query, name: pickupCity, schema: {type: string}}
+        - {in: query, name: pickupState, schema: {type: string}}
+        - {in: query, name: deliveryCity, schema: {type: string}}
+        - {in: query, name: deliveryState, schema: {type: string}}
+        - {in: query, name: availableDateFrom, schema: {type: string, format: date}}
+        - {in: query, name: availableDateTo, schema: {type: string, format: date}}
+        - {in: query, name: minCapacity, schema: {type: number, minimum: 0}, description: 'Smallest free capacity, in the unit of capacityUnit'}
+        - {in: query, name: capacityUnit, schema: {type: string, enum: [kg, tonne], default: tonne}}
+        - in: query
+          name: status
+          description: One or more values, separated by commas
+          style: form
+          explode: false
+          schema: {type: array, items: {type: string, enum: [open, booked, completed, cancelled]}}
+        - {in: query, name: search, schema: {type: string, maxLength: 100}, description: City; for Admin also the transporter}
+        - {in: query, name: sort, schema: {type: string, enum: [available_date, newest, rate_low], default: available_date}}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Paginated return routes
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TripList'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Return Routes]
+      summary: Publish a return route
+      operationId: createTrip
+      description: |-
+        Access: Verified Transporter with a vehicle.
+        The route is open as soon as it is saved. The free capacity cannot be more than the vehicle can carry.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TripInput'}
+      responses:
+        '201':
+          description: Return route published
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Trip'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /trips/{tripId}:
+    parameters:
+      - {$ref: '#/components/parameters/TripId'}
+    get:
+      tags: [Return Routes]
+      summary: Get return route details
+      operationId: getTrip
+      description: |-
+        Access: Shipper, owner Transporter, Admin.
+        A shipper sees open routes and routes they have offered on or booked.
+      responses:
+        '200':
+          description: Return route details
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Trip'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Return Routes]
+      summary: Edit a return route before an offer is accepted
+      operationId: updateTrip
+      description: |-
+        Access: Owner Transporter, Admin.
+        Offers already sent do not change. The shippers who sent them are notified.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TripUpdate'}
+      responses:
+        '200':
+          description: Return route updated
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Trip'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Route is already booked or cannot be edited
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+    delete:
+      tags: [Return Routes]
+      summary: Cancel an unbooked return route
+      operationId: cancelTrip
+      description: |-
+        Access: Owner Transporter, Admin.
+        The record stays with status cancelled, and pending offers are rejected.
+      responses:
+        '200':
+          description: Return route cancelled
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Trip'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Route already has a booking
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /trips/{tripId}/offers:
+    parameters:
+      - {$ref: '#/components/parameters/TripId'}
+    get:
+      tags: [Route Offers]
+      summary: List and compare offers for a return route
+      operationId: listTripOffers
+      description: |-
+        Access: Owner Transporter, Shipper, Admin.
+        The owner and Admin see all offers. A shipper sees only their own.
+      parameters:
+        - in: query
+          name: status
+          description: One or more values, separated by commas
+          style: form
+          explode: false
+          schema: {type: array, items: {type: string, enum: [pending, accepted, rejected, withdrawn]}}
+        - {in: query, name: sort, schema: {type: string, enum: [amount_low, amount_high, newest], default: amount_high}}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Offers
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RouteOfferList'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Route Offers]
+      summary: Submit an offer for a return route
+      operationId: submitRouteOffer
+      description: |-
+        Access: Verified Shipper.
+        One pending offer for each shipper and route. The goods, weight, both addresses and pickup date are required.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RouteOfferInput'}
+      responses:
+        '201':
+          description: Offer submitted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RouteOffer'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Route is not open, the goods are heavier than the free capacity, or a pending offer already exists
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /route-offers:
+    get:
+      tags: [Route Offers]
+      summary: List my offers
+      operationId: listRouteOffers
+      description: |-
+        Access: Any signed-in user.
+        Shipper: offers sent. Transporter: offers received on own routes. Admin: all.
+      parameters:
+        - in: query
+          name: status
+          description: One or more values, separated by commas
+          style: form
+          explode: false
+          schema: {type: array, items: {type: string, enum: [pending, accepted, rejected, withdrawn]}}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Offers
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RouteOfferList'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /route-offers/{routeOfferId}:
+    parameters:
+      - {$ref: '#/components/parameters/RouteOfferId'}
+    get:
+      tags: [Route Offers]
+      summary: Get offer details
+      operationId: getRouteOffer
+      description: 'Access: Shipper who sent it, owner Transporter of the route, Admin.'
+      responses:
+        '200':
+          description: Offer
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RouteOffer'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /route-offers/{routeOfferId}/withdraw:
+    parameters:
+      - {$ref: '#/components/parameters/RouteOfferId'}
+    post:
+      tags: [Route Offers]
+      summary: Withdraw own pending offer
+      operationId: withdrawRouteOffer
+      description: 'Access: Shipper who sent it.'
+      responses:
+        '200':
+          description: Offer withdrawn
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RouteOffer'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Offer is no longer pending
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /route-offers/{routeOfferId}/decision:
+    parameters:
+      - {$ref: '#/components/parameters/RouteOfferId'}
+    post:
+      tags: [Route Offers]
+      summary: Accept or reject a route offer
+      operationId: decideRouteOffer
+      description: |-
+        Access: Owner Transporter of the route, Admin.
+        Accepting does all of this in one transaction: accepts this offer, rejects the other pending ones, sets the route to booked, creates one booking and creates its tracking session with status waiting. The booking keeps the percentages and the vehicle number of that moment.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DecisionRequest'}
+      responses:
+        '200':
+          description: Decision applied
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RouteOfferDecisionResult'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Another offer was accepted or this offer is no longer pending, or the vehicle already has a booking on these dates
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /bookings:
+    get:
+      tags: [Bookings]
+      summary: List bookings visible to current user
+      operationId: listBookings
+      description: |-
+        Access: Any signed-in user.
+        Shipper and Transporter: own bookings. Admin: all. Use status=delivered,cancelled for history.
+      parameters:
+        - in: query
+          name: status
+          description: One or more values, separated by commas
+          style: form
+          explode: false
+          schema: {type: array, items: {type: string, enum: [confirmed, in_progress, delivered, cancelled]}}
+        - {in: query, name: bookingType, schema: {type: string, enum: [load, route]}}
+        - {in: query, name: finalPaymentDue, schema: {type: boolean}, description: Only delivered bookings whose final payment is not made}
+        - {in: query, name: otherPartyId, schema: {type: integer, format: int64}, description: Only bookings with this shipper or transporter}
+        - {in: query, name: dateFrom, schema: {type: string, format: date}, description: Created on or after}
+        - {in: query, name: dateTo, schema: {type: string, format: date}, description: Created on or before}
+        - {in: query, name: search, schema: {type: string, maxLength: 100}, description: 'Booking number, city or name'}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Booking list
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookingList'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /bookings/{bookingId}:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    get:
+      tags: [Bookings]
+      summary: Get booking details
+      operationId: getBooking
+      description: 'Access: Shipper and Transporter of the booking, Admin.'
+      responses:
+        '200':
+          description: Booking
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookingDetails'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /bookings/{bookingId}/pickup:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    post:
+      tags: [Bookings]
+      summary: Confirm goods pickup
+      operationId: confirmPickup
+      description: |-
+        Access: Transporter of the booking.
+        Allowed when the booking is confirmed and the advance is paid; without the advance the answer is 409 with ADVANCE_NOT_PAID. In one transaction the booking moves to in_progress, a load moves to in_transit and the event picked_up is added.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TrackingStep'}
+      responses:
+        '200':
+          description: Pickup recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Booking'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The advance is not paid, or the booking is not ready for pickup
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /bookings/{bookingId}/delivery:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    post:
+      tags: [Bookings]
+      summary: Confirm goods delivery with the code
+      operationId: confirmDelivery
+      description: |-
+        Access: Transporter of the booking.
+        Allowed after the step reached_delivery. The shipper gets a 6-digit code by email and gives it to the person who receives the goods; the transporter enters it here. A wrong code gets 400 with INVALID_CODE, and attempts are limited. In one transaction the booking moves to delivered, the load to delivered or the return route to completed, the tracking session to completed, and the event delivered is added.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeliveryConfirmation'}
+      responses:
+        '200':
+          description: Delivery recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Booking'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Booking is not ready for delivery
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /bookings/{bookingId}/delivery-code:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    post:
+      tags: [Bookings]
+      summary: Send the delivery code again
+      operationId: sendDeliveryCode
+      description: |-
+        Access: Shipper and Transporter of the booking.
+        The first code is emailed to the shipper when the step reached_delivery is saved. A new code stops the older one. The code is never in an API answer.
+      responses:
+        '202':
+          description: Code sent to the shipper
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageResponse'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The goods have not reached the delivery place, or are already delivered
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /bookings/{bookingId}/cancel:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    post:
+      tags: [Bookings]
+      summary: Cancel booking before pickup
+      operationId: cancelBooking
+      description: |-
+        Access: Shipper and Transporter of the booking, Admin.
+        Not possible after pickup. A reason is always required. The refund of a paid advance goes back the way it was paid. The tracking session is cancelled too. The load or return route is not opened again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties: {reason: {type: string, minLength: 1, example: The date has changed}}
+      responses:
+        '200':
+          description: Booking cancelled; refund may be pending
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CancelBookingResult'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Booking already picked up, delivered or cancelled
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /bookings/{bookingId}/tracking:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    get:
+      tags: [Live Tracking]
+      summary: Get tracking status, last position and steps
+      operationId: getTracking
+      description: |-
+        Access: Shipper and Transporter of the booking, Admin.
+        Use it to open the map, to refresh it and to catch up after a lost connection.
+      responses:
+        '200':
+          description: Tracking
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Tracking'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /bookings/{bookingId}/tracking/start:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    post:
+      tags: [Live Tracking]
+      summary: Start tracking
+      operationId: startTracking
+      description: |-
+        Access: Transporter of the booking.
+        Moves the session from waiting to active and adds tracking_started. If the person refuses location permission, steps can still be updated by hand.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TrackingStep'}
+      responses:
+        '200':
+          description: Tracking updated
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Tracking'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Not possible in the current tracking status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /bookings/{bookingId}/tracking/pause:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    post:
+      tags: [Live Tracking]
+      summary: Pause tracking
+      operationId: pauseTracking
+      description: |-
+        Access: Transporter of the booking.
+        Moves the session from active to paused and adds tracking_paused. Send the reason, such as a night halt, in description.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TrackingStep'}
+      responses:
+        '200':
+          description: Tracking updated
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Tracking'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Not possible in the current tracking status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /bookings/{bookingId}/tracking/resume:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    post:
+      tags: [Live Tracking]
+      summary: Resume tracking
+      operationId: resumeTracking
+      description: |-
+        Access: Transporter of the booking.
+        Moves the same session from paused to active and adds tracking_resumed.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TrackingStep'}
+      responses:
+        '200':
+          description: Tracking updated
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Tracking'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Not possible in the current tracking status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /bookings/{bookingId}/tracking/events:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    post:
+      tags: [Live Tracking]
+      summary: Update a journey step
+      operationId: addTrackingEvent
+      description: |-
+        Access: Transporter of the booking.
+        The order is reached_pickup, picked_up, in_transit, reached_delivery, delivered; steps out of order are refused. picked_up and delivered are added by the pickup and delivery routes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TrackingEventInput'}
+      responses:
+        '201':
+          description: Step saved
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Tracking'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Step is out of order or the tracking session has ended
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /bookings/{bookingId}/tracking/locations:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    post:
+      tags: [Live Tracking]
+      summary: Send a batch of GPS points
+      operationId: sendLocations
+      description: |-
+        Access: Transporter of the booking.
+        Points are accepted only while the session is active. Points read earlier and sent late keep their own time, and never replace a newer last position. Points sent twice are stored once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LocationBatch'}
+            example:
+              points:
+                - latitude: 26.9124
+                  longitude: 75.7873
+                  accuracyMeters: 8
+                  speed: 14.4
+                  heading: 42
+                  recordedAt: '2027-01-11T09:30:00Z'
+      responses:
+        '200':
+          description: Points processed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LocationBatchResult'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Tracking is not active
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /payments:
+    get:
+      tags: [Payments]
+      summary: List payments
+      operationId: listPayments
+      description: |-
+        Access: Any signed-in user.
+        Shipper: own payments. Transporter: payments on own bookings. Admin: all.
+      parameters:
+        - in: query
+          name: status
+          description: One or more values, separated by commas
+          style: form
+          explode: false
+          schema: {type: array, items: {type: string, enum: [pending, successful, failed, refunded]}}
+        - {in: query, name: paymentType, schema: {type: string, enum: [advance, final]}}
+        - {in: query, name: hasRefund, schema: {type: boolean}}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Payments
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaymentList'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /payments/{paymentId}:
+    parameters:
+      - {$ref: '#/components/parameters/PaymentId'}
+    get:
+      tags: [Payments]
+      summary: Get payment status
+      operationId: getPayment
+      description: |-
+        Access: Shipper and Transporter of the booking, Admin.
+        The app reads this after the person returns from the payment page. The status changes only from a verified provider event.
+      responses:
+        '200':
+          description: Payment status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Payment'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /bookings/{bookingId}/payments:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    get:
+      tags: [Payments]
+      summary: List payments for a booking
+      operationId: listBookingPayments
+      description: |-
+        Access: Shipper and Transporter of the booking, Admin.
+        At most one advance and one final payment.
+      responses:
+        '200':
+          description: Payment records
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Payment'}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /bookings/{bookingId}/payments/advance:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    post:
+      tags: [Payments]
+      summary: Start the advance payment
+      operationId: startAdvancePayment
+      description: |-
+        Access: Shipper of the booking.
+        The amount is amounts.advanceAmount of the booking. It must be paid within 24 hours of the booking, or the system cancels the booking. After a failed or unfinished attempt, call it again; the same payment record is used.
+      responses:
+        '201':
+          description: Advance payment started
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaymentInitiation'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Advance already paid, or the booking is not waiting for it
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /bookings/{bookingId}/payments/final:
+    parameters:
+      - {$ref: '#/components/parameters/BookingId'}
+    post:
+      tags: [Payments]
+      summary: Start the final payment
+      operationId: startFinalPayment
+      description: |-
+        Access: Shipper of the booking.
+        The booking must be delivered. The amount is amounts.finalAmount of the booking: the agreed amount less the advance, plus the shipper commission. After a failed or unfinished attempt, call it again; the same payment record is used. After it succeeds, one settlement of amounts.transporterPayout is created.
+      responses:
+        '201':
+          description: Final payment started
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaymentInitiation'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Booking not delivered or final payment already made
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /payments/webhook:
+    post:
+      tags: [Payments]
+      summary: Payment provider webhook
+      operationId: paymentWebhook
+      description: Called by the provider, not by the app. The signature is checked, and an event that arrives twice has no second effect. Refund events use this route too.
+      security: []
+      parameters:
+        - {in: header, name: X-Provider-Signature, required: true, description: The real header name depends on the provider, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: true}
+      responses:
+        '200':
+          description: Webhook accepted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /settlements:
+    get:
+      tags: [Settlements]
+      summary: List settlements
+      operationId: listSettlements
+      description: |-
+        Access: Transporter, Admin.
+        Transporter: own settlements. Admin: all.
+      parameters:
+        - in: query
+          name: status
+          description: One or more values, separated by commas
+          style: form
+          explode: false
+          schema: {type: array, items: {type: string, enum: [pending, processing, successful, failed]}}
+        - {in: query, name: search, schema: {type: string, maxLength: 100}, description: Booking number or transporter}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Settlement list
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SettlementList'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /settlements/{settlementId}:
+    parameters:
+      - {$ref: '#/components/parameters/SettlementId'}
+    get:
+      tags: [Settlements]
+      summary: Get settlement details
+      operationId: getSettlement
+      description: 'Access: Transporter who receives it, Admin.'
+      responses:
+        '200':
+          description: Settlement details
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Settlement'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /settlements/webhook:
+    post:
+      tags: [Settlements]
+      summary: Payout provider webhook
+      operationId: settlementWebhook
+      description: Called by the provider, not by the app. The signature is checked, and an event that arrives twice has no second effect.
+      security: []
+      parameters:
+        - {in: header, name: X-Provider-Signature, required: true, description: The real header name depends on the provider, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: true}
+      responses:
+        '200':
+          description: Webhook accepted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /conversations:
+    get:
+      tags: [Conversations]
+      summary: List current user's conversations
+      operationId: listConversations
+      description: |-
+        Access: Shipper, Transporter.
+        Newest message first.
+      parameters:
+        - {in: query, name: search, schema: {type: string, maxLength: 100}, description: Name of the other person}
+      responses:
+        '200':
+          description: Conversation list
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Conversation'}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Conversations]
+      summary: Get or create the conversation with another person
+      operationId: openConversation
+      description: |-
+        Access: Shipper, Transporter.
+        One permanent conversation for each shipper and transporter pair. Admin cannot read conversations.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [participantUserId]
+              properties: {participantUserId: {type: integer, format: int64}}
+      responses:
+        '200':
+          description: Existing conversation returned
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Conversation'}
+        '201':
+          description: Conversation created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Conversation'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /conversations/{conversationId}/messages:
+    parameters:
+      - {$ref: '#/components/parameters/ConversationId'}
+    get:
+      tags: [Conversations]
+      summary: Get conversation messages
+      operationId: listMessages
+      description: |-
+        Access: The two people in the conversation.
+        Reading them marks messages from the other person as delivered.
+      parameters:
+        - {in: query, name: beforeMessageId, schema: {type: integer, format: int64}, description: Loads older messages}
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      responses:
+        '200':
+          description: Messages in chronological order
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Message'}}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Conversations]
+      summary: Send a text message
+      operationId: sendMessage
+      description: |-
+        Access: The two people in the conversation.
+        Messages cannot be edited or deleted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [messageText]
+              properties: {messageText: {type: string, minLength: 1, example: I can load before 8 AM.}}
+      responses:
+        '201':
+          description: Message created with sent status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Message'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /conversations/{conversationId}/read:
+    parameters:
+      - {$ref: '#/components/parameters/ConversationId'}
+    post:
+      tags: [Conversations]
+      summary: Mark received messages as read
+      operationId: markConversationRead
+      description: 'Access: The two people in the conversation.'
+      responses:
+        '200':
+          description: Read state updated
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageResponse'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: List current user's notifications
+      operationId: listNotifications
+      description: |-
+        Access: Any signed-in user.
+        Notifications cannot be deleted or switched off.
+      parameters:
+        - {in: query, name: unreadOnly, schema: {type: boolean, default: false}}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Notifications
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationList'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /notifications/{notificationId}/read:
+    parameters:
+      - {$ref: '#/components/parameters/NotificationId'}
+    post:
+      tags: [Notifications]
+      summary: Mark notification as read
+      operationId: markNotificationRead
+      description: 'Access: Owner of the notification.'
+      responses:
+        '200':
+          description: Notification marked as read
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Notification'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /notifications/read-all:
+    post:
+      tags: [Notifications]
+      summary: Mark all notifications as read
+      operationId: markAllNotificationsRead
+      description: 'Access: Any signed-in user.'
+      responses:
+        '200':
+          description: All marked as read
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageResponse'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /ai/conversations:
+    get:
+      tags: [AI Assistant]
+      summary: List own AI chats
+      operationId: listAiConversations
+      description: |-
+        Access: Any signed-in user.
+        AI chats are kept for 90 days.
+      parameters:
+        - {in: query, name: status, schema: {type: string, enum: [active, archived], default: active}}
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: AI chats
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiConversationList'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [AI Assistant]
+      summary: Start a new AI chat
+      operationId: createAiConversation
+      description: |-
+        Access: Any signed-in user.
+        The title is made from the first question.
+      responses:
+        '201':
+          description: AI chat created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiConversation'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /ai/conversations/{aiConversationId}/messages:
+    parameters:
+      - {$ref: '#/components/parameters/AiConversationId'}
+    get:
+      tags: [AI Assistant]
+      summary: Get messages of an AI chat
+      operationId: listAiMessages
+      description: |-
+        Access: Owner of the AI chat.
+        Tool results are kept in the database and are not returned.
+      parameters:
+        - {in: query, name: beforeMessageId, schema: {type: integer, format: int64}, description: Loads older messages}
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      responses:
+        '200':
+          description: Messages in chronological order
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/AiMessage'}}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [AI Assistant]
+      summary: Ask the assistant
+      operationId: sendAiMessage
+      description: |-
+        Access: Owner of the AI chat.
+        The assistant has the same rights as the signed-in person and uses only the tools of that role. It searches, briefs, compares and prepares actions; Admin gets read-only answers. A person who is not verified can search and ask for help, but cannot prepare actions. When the daily message limit is used up, the answer is 429. A prepared action comes back as a card with cardType action. Typing "yes" does not confirm it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AiMessageInput'}
+      responses:
+        '201':
+          description: Question saved and answered
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiReply'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The chat is archived
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          description: The assistant is not available now, or its monthly limit is used up. The rest of SmartLoad keeps working.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /ai/conversations/{aiConversationId}/archive:
+    parameters:
+      - {$ref: '#/components/parameters/AiConversationId'}
+    post:
+      tags: [AI Assistant]
+      summary: Archive an AI chat
+      operationId: archiveAiConversation
+      description: 'Access: Owner of the AI chat.'
+      responses:
+        '200':
+          description: AI chat archived
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiConversation'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /ai/actions/{aiActionId}:
+    parameters:
+      - {$ref: '#/components/parameters/AiActionId'}
+    get:
+      tags: [AI Assistant]
+      summary: Get the state of an action
+      operationId: getAiAction
+      description: 'Access: Person who asked for the action.'
+      responses:
+        '200':
+          description: Action
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiAction'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /ai/actions/{aiActionId}/confirm:
+    parameters:
+      - {$ref: '#/components/parameters/AiActionId'}
+    post:
+      tags: [AI Assistant]
+      summary: Confirm and run an action
+      operationId: confirmAiAction
+      description: |-
+        Access: Person who asked for the action.
+        Called by the Confirm button. The backend checks role, verification, status and expiry again, then runs the same use case as the page, once. Pressing Confirm twice does not repeat it. When a rule refuses it, actionStatus is failed and failureReason says why.
+      responses:
+        '200':
+          description: Action completed or failed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiAction'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The action was cancelled or has expired
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /ai/actions/{aiActionId}/cancel:
+    parameters:
+      - {$ref: '#/components/parameters/AiActionId'}
+    post:
+      tags: [AI Assistant]
+      summary: Cancel a prepared action
+      operationId: cancelAiAction
+      description: 'Access: Person who asked for the action.'
+      responses:
+        '200':
+          description: Action cancelled
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiAction'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The action is no longer waiting for confirmation
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /ai/messages/{aiMessageId}/feedback:
+    parameters:
+      - {$ref: '#/components/parameters/AiMessageId'}
+    post:
+      tags: [AI Assistant]
+      summary: Rate an answer
+      operationId: rateAiMessage
+      description: |-
+        Access: Owner of the AI chat.
+        One rating for each person and answer. Sending it again changes the rating.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AiFeedbackInput'}
+      responses:
+        '200':
+          description: Rating saved
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiFeedback'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /platform/fees:
+    get:
+      tags: [Platform]
+      summary: Get the current advance and commission percentages
+      operationId: getPlatformFees
+      description: |-
+        Access: Any signed-in user.
+        The app uses them to show the amounts before a person sends or accepts a quotation or offer.
+      responses:
+        '200':
+          description: Percentages
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PlatformFees'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /platform/maintenance:
+    get:
+      tags: [Platform]
+      summary: Get the maintenance state
+      operationId: getMaintenance
+      security: []
+      responses:
+        '200':
+          description: Maintenance state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Maintenance'}
+    put:
+      tags: [Platform]
+      summary: Turn maintenance mode on or off
+      operationId: updateMaintenance
+      description: |-
+        Access: Admin.
+        Admins can still log in and work during maintenance.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MaintenanceUpdate'}
+      responses:
+        '200':
+          description: Maintenance state changed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Maintenance'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /health/live:
+    get:
+      tags: [Platform]
+      summary: Check that the API is running
+      operationId: healthLive
+      security: []
+      responses:
+        '200':
+          description: Running
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+  /health/ready:
+    get:
+      tags: [Platform]
+      summary: Check that the API can take requests
+      operationId: healthReady
+      description: Checks the database connection. Shows no internal details.
+      security: []
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+        '503':
+          description: Not ready
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    DocumentId: {in: path, name: documentId, required: true, schema: {type: integer, format: int64}}
+    LoadId: {in: path, name: loadId, required: true, schema: {type: integer, format: int64}}
+    QuotationId: {in: path, name: quotationId, required: true, schema: {type: integer, format: int64}}
+    TripId: {in: path, name: tripId, required: true, schema: {type: integer, format: int64}}
+    RouteOfferId: {in: path, name: routeOfferId, required: true, schema: {type: integer, format: int64}}
+    BookingId: {in: path, name: bookingId, required: true, schema: {type: integer, format: int64}}
+    PaymentId: {in: path, name: paymentId, required: true, schema: {type: integer, format: int64}}
+    SettlementId: {in: path, name: settlementId, required: true, schema: {type: integer, format: int64}}
+    ConversationId: {in: path, name: conversationId, required: true, schema: {type: integer, format: int64}}
+    NotificationId: {in: path, name: notificationId, required: true, schema: {type: integer, format: int64}}
+    UserId: {in: path, name: userId, required: true, schema: {type: integer, format: int64}}
+    VerificationId: {in: path, name: verificationId, required: true, schema: {type: integer, format: int64}}
+    BankAccountId: {in: path, name: bankAccountId, required: true, schema: {type: integer, format: int64}}
+    AiConversationId: {in: path, name: aiConversationId, required: true, schema: {type: integer, format: int64}}
+    AiActionId: {in: path, name: aiActionId, required: true, schema: {type: integer, format: int64}}
+    AiMessageId: {in: path, name: aiMessageId, required: true, schema: {type: integer, format: int64}}
+    Page: {in: query, name: page, schema: {type: integer, minimum: 1, default: 1}}
+    Limit: {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+  responses:
+    BadRequest:
+      description: Invalid request or validation error
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            success: false
+            error:
+              code: VALIDATION_ERROR
+              message: Request validation failed
+    Unauthorized:
+      description: Missing, invalid or expired credentials
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            success: false
+            error:
+              code: UNAUTHORIZED
+              message: Please log in again
+    Forbidden:
+      description: The person may not do this
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            success: false
+            error:
+              code: FORBIDDEN
+              message: You do not have permission
+    NotFound:
+      description: Record not found, or not visible to this person
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            success: false
+            error:
+              code: NOT_FOUND
+              message: Record not found
+    TooManyRequests:
+      description: Too many requests
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            success: false
+            error:
+              code: RATE_LIMITED
+              message: Please try again later
+  schemas:
+    Error:
+      type: object
+      required: [success, error]
+      properties:
+        success: {type: boolean, example: false}
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: {type: string, example: VALIDATION_ERROR}
+            message: {type: string, example: Request validation failed}
+            details: {type: array, items: {type: object, properties: {field: {type: string}, message: {type: string}}}}
+        requestId: {type: string}
+    MessageResponse:
+      type: object
+      required: [success, message]
+      properties: {success: {type: boolean, example: true}, message: {type: string}}
+    Pagination:
+      type: object
+      required: [page, limit, totalItems, totalPages]
+      properties: {page: {type: integer}, limit: {type: integer}, totalItems: {type: integer}, totalPages: {type: integer}}
+    TokenResponse:
+      type: object
+      required: [accessToken, refreshToken, tokenType, expiresIn]
+      properties:
+        accessToken: {type: string}
+        refreshToken: {type: string, description: A new refresh token. The one that was sent stops working.}
+        tokenType: {type: string, example: Bearer}
+        expiresIn: {type: integer, example: 900, description: Seconds until the access token expires}
+    AuthResponse:
+      type: object
+      required: [user, accessToken, refreshToken, tokenType, expiresIn]
+      properties:
+        user: {$ref: '#/components/schemas/User'}
+        accessToken: {type: string}
+        refreshToken: {type: string}
+        tokenType: {type: string, example: Bearer}
+        expiresIn: {type: integer, example: 900}
+    RegisterRequest:
+      type: object
+      required: [fullName, email, phoneNumber, password, role]
+      properties:
+        fullName: {type: string, maxLength: 100, example: Anil Kumar}
+        email: {type: string, format: email, maxLength: 255, example: anil@example.com}
+        phoneNumber: {type: string, maxLength: 15, example: '9876543210'}
+        password: {type: string, format: password, minLength: 8, description: 'At least 8 characters with upper and lower case letters, a number and a symbol'}
+        role: {type: string, enum: [shipper, transporter]}
+        businessName: {type: string, maxLength: 150, description: Required when role is shipper. Not used for a transporter., example: Kumar Traders}
+    RegisterResponse:
+      type: object
+      required: [user, message]
+      properties:
+        user: {$ref: '#/components/schemas/User'}
+        codeExpiresAt: {type: string, format: date-time}
+        message: {type: string, example: We sent a 6-digit code to your email.}
+    GoogleAuthResult:
+      type: object
+      description: The result of a Google sign-in. With logged_in, auth is filled. With signup_required, the other fields are filled and the app asks for the role and mobile number.
+      required: [status]
+      properties:
+        status: {type: string, enum: [logged_in, signup_required]}
+        auth: {type: object, allOf: [{$ref: '#/components/schemas/AuthResponse'}], nullable: true}
+        signupToken: {type: string, nullable: true, description: Short-lived token for POST /auth/google/register}
+        email: {type: string, nullable: true, format: email, example: anil@example.com}
+        fullName: {type: string, nullable: true, example: Anil Kumar}
+    GoogleRegisterRequest:
+      type: object
+      required: [signupToken, role, phoneNumber]
+      properties:
+        signupToken: {type: string}
+        role: {type: string, enum: [shipper, transporter]}
+        phoneNumber: {type: string, maxLength: 15, example: '9876543210'}
+        fullName: {type: string, maxLength: 100, description: Leave out to use the name from Google, example: Anil Kumar}
+        businessName: {type: string, maxLength: 150, description: Required when role is shipper. Not used for a transporter., example: Kumar Traders}
+    User:
+      type: object
+      required: [userId, fullName, email, phoneNumber, role, accountStatus, emailVerified]
+      properties:
+        userId: {type: integer, format: int64}
+        fullName: {type: string, maxLength: 100, example: Anil Kumar}
+        email: {type: string, format: email, maxLength: 255, example: anil@example.com}
+        phoneNumber: {type: string, maxLength: 15, example: '9876543210'}
+        role: {type: string, enum: [shipper, transporter, admin]}
+        accountStatus: {type: string, enum: [active, inactive, suspended]}
+        emailVerified: {type: boolean}
+        emailVerifiedAt: {type: string, format: date-time, nullable: true}
+        profilePhotoUrl: {type: string, format: uri, nullable: true, description: Null when there is no picture. Show initials.}
+        verificationStatus:
+          type: string
+          enum: [pending, approved, rejected, resubmission_required]
+          nullable: true
+          description: Null for an Admin and for a person who has not uploaded any document
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    PersonSummary:
+      type: object
+      description: What the other side of the marketplace may see about a person
+      required: [userId, fullName]
+      properties:
+        userId: {type: integer, format: int64}
+        fullName: {type: string, example: Anil Kumar}
+        businessName: {type: string, nullable: true, description: Only for a shipper, example: Kumar Traders}
+        city: {type: string, nullable: true, example: Bhiwandi}
+        state: {type: string, nullable: true, example: Maharashtra}
+        profilePhotoUrl: {type: string, format: uri, nullable: true}
+        verificationStatus: {type: string, enum: [pending, approved, rejected, resubmission_required], nullable: true}
+    VehicleSummary:
+      type: object
+      description: What a shipper may see about the vehicle
+      properties:
+        vehicleType: {type: string, example: 'Closed body, 20 ft'}
+        manufacturer: {type: string, example: Ashok Leyland}
+        vehicleModel: {type: string, example: '1920'}
+        registrationNumber: {type: string, example: MH46BM4471}
+        vehicleCapacity: {type: number, example: 14}
+        capacityUnit: {type: string, enum: [kg, tonne]}
+    TransporterSummary:
+      allOf:
+        - {$ref: '#/components/schemas/PersonSummary'}
+        - type: object
+          properties:
+            vehicle: {type: object, allOf: [{$ref: '#/components/schemas/VehicleSummary'}], nullable: true}
+            verifiedAt: {type: string, format: date-time, nullable: true}
+            approvedDocumentTypes:
+              type: array
+              items: {type: string, enum: [government_id, business_registration, driving_licence, vehicle_rc, insurance, fitness_certificate, permit]}
+    ShipperProfileInput:
+      type: object
+      required: [businessName, address, city, state, pincode]
+      properties:
+        businessName: {type: string, maxLength: 150, example: Kumar Traders}
+        businessRegistrationNumber: {type: string, maxLength: 100, nullable: true, example: 27AAFCD4821K1Z3}
+        address: {type: string, example: 'Gala 12, Mankoli Road'}
+        city: {type: string, maxLength: 100, example: Bhiwandi}
+        state: {type: string, maxLength: 100, example: Maharashtra}
+        pincode: {type: string, maxLength: 10, example: '421302'}
+    ShipperProfile:
+      type: object
+      required: [shipperId, businessName]
+      properties:
+        shipperId: {type: integer, format: int64}
+        businessName: {type: string, maxLength: 150, example: Kumar Traders}
+        businessRegistrationNumber: {type: string, maxLength: 100, nullable: true}
+        address: {type: string, nullable: true, example: 'Gala 12, Mankoli Road'}
+        city: {type: string, maxLength: 100, nullable: true, example: Bhiwandi}
+        state: {type: string, maxLength: 100, nullable: true, example: Maharashtra}
+        pincode: {type: string, maxLength: 10, nullable: true, example: '421302'}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    TransporterProfileInput:
+      type: object
+      required: [address, city, state, pincode]
+      properties:
+        address: {type: string, example: 'Gala 12, Mankoli Road'}
+        city: {type: string, maxLength: 100, example: Bhiwandi}
+        state: {type: string, maxLength: 100, example: Maharashtra}
+        pincode: {type: string, maxLength: 10, example: '421302'}
+    TransporterProfile:
+      type: object
+      required: [transporterId]
+      properties:
+        transporterId: {type: integer, format: int64}
+        address: {type: string, nullable: true, example: 'Gala 12, Mankoli Road'}
+        city: {type: string, maxLength: 100, nullable: true, example: Bhiwandi}
+        state: {type: string, maxLength: 100, nullable: true, example: Maharashtra}
+        pincode: {type: string, maxLength: 10, nullable: true, example: '421302'}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    VehicleInput:
+      type: object
+      required: [vehicleType, registrationNumber, vehicleCapacity, capacityUnit, vehicleModel, manufacturer]
+      properties:
+        vehicleType: {type: string, maxLength: 100, example: 'Closed body, 20 ft'}
+        registrationNumber: {type: string, maxLength: 30, example: MH46BM4471}
+        vehicleCapacity: {type: number, exclusiveMinimum: true, minimum: 0, example: 14}
+        capacityUnit: {type: string, enum: [kg, tonne]}
+        vehicleModel: {type: string, maxLength: 100, example: '1920'}
+        manufacturer: {type: string, maxLength: 100, example: Ashok Leyland}
+    Vehicle:
+      allOf:
+        - {$ref: '#/components/schemas/VehicleInput'}
+        - type: object
+          required: [vehicleId, transporterId]
+          properties:
+            vehicleId: {type: integer, format: int64}
+            transporterId: {type: integer, format: int64}
+            createdAt: {type: string, format: date-time}
+            updatedAt: {type: string, format: date-time}
+    BankAccountInput:
+      type: object
+      required: [accountHolderName, accountNumber, ifscCode, bankName, branchName]
+      properties:
+        accountHolderName: {type: string, maxLength: 150, example: Anil Kumar}
+        accountNumber: {type: string, maxLength: 50, example: '123456781234'}
+        ifscCode: {type: string, minLength: 11, maxLength: 11, example: PUNB0441200}
+        bankName: {type: string, maxLength: 150, example: Punjab National Bank}
+        branchName: {type: string, maxLength: 255, example: 'Kalamboli, Navi Mumbai'}
+    BankAccount:
+      type: object
+      required: [bankAccountId, userId, verificationStatus]
+      properties:
+        bankAccountId: {type: integer, format: int64}
+        userId: {type: integer, format: int64}
+        accountHolderName: {type: string, example: Anil Kumar}
+        maskedAccountNumber: {type: string, example: XXXXXX1234}
+        ifscCode: {type: string, example: PUNB0441200}
+        bankName: {type: string, example: Punjab National Bank}
+        branchName: {type: string, example: 'Kalamboli, Navi Mumbai'}
+        verificationStatus: {type: string, enum: [pending, approved, rejected]}
+        verifiedAt: {type: string, format: date-time, nullable: true}
+        verifiedBy: {type: integer, format: int64, nullable: true}
+        rejectionReason: {type: string, nullable: true}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    Document:
+      type: object
+      required: [documentId, verificationId, documentType, documentName, documentStatus, isRequired]
+      properties:
+        documentId: {type: integer, format: int64}
+        verificationId: {type: integer, format: int64}
+        documentType: {type: string, enum: [government_id, business_registration, driving_licence, vehicle_rc, insurance, fitness_certificate, permit]}
+        documentName: {type: string, maxLength: 255, example: insurance.pdf}
+        documentStatus: {type: string, enum: [pending, approved, rejected, resubmission_required]}
+        rejectionReason:
+          type: string
+          nullable: true
+          example: The scan is not clear enough to read
+          description: Why this document was rejected or a new scan was asked for. Null for a pending or approved document.
+        isRequired: {type: boolean, description: Set by the backend. Fitness certificate and permit are asked for only when the vehicle needs them.}
+        expiryDate: {type: string, format: date, nullable: true, description: 'For documents that expire, such as insurance and permit. The user is reminded before this date.'}
+        uploadedAt: {type: string, format: date-time}
+    Verification:
+      type: object
+      required: [verificationId, userId, verificationStatus, documents]
+      properties:
+        verificationId: {type: integer, format: int64}
+        userId: {type: integer, format: int64}
+        verificationStatus: {type: string, enum: [pending, approved, rejected, resubmission_required]}
+        submittedAt: {type: string, format: date-time, nullable: true, description: Null while documents are uploaded but not submitted}
+        reviewedAt: {type: string, format: date-time, nullable: true}
+        reviewedBy: {type: integer, format: int64, nullable: true}
+        rejectionReason: {type: string, nullable: true, description: Reason for the whole verification. Each document has its own reason.}
+        documents: {type: array, items: {$ref: '#/components/schemas/Document'}}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    FileLink:
+      type: object
+      required: [url, expiresAt]
+      properties: {url: {type: string, format: uri, description: Short-lived private link}, expiresAt: {type: string, format: date-time}}
+    LoadInput:
+      type: object
+      required: [loadTitle, goodsType, totalWeight, weightUnit, pickupAddress, pickupCity, pickupState, pickupPincode, pickupDate, deliveryAddress, deliveryCity, deliveryState, deliveryPincode]
+      properties:
+        loadTitle: {type: string, maxLength: 200, example: Packaged foods}
+        goodsType: {type: string, maxLength: 100, example: Food}
+        totalWeight: {type: number, exclusiveMinimum: true, minimum: 0, example: 8}
+        weightUnit: {type: string, enum: [kg, tonne]}
+        requiredVehicleType: {type: string, maxLength: 100, nullable: true, description: Null means any vehicle type, example: Closed body}
+        description: {type: string, nullable: true}
+        pickupAddress: {type: string, example: 'Chakan MIDC, Phase 2, Gate 5'}
+        pickupCity: {type: string, maxLength: 100, example: Pune}
+        pickupState: {type: string, maxLength: 100, example: Maharashtra}
+        pickupPincode: {type: string, maxLength: 10, example: '410501'}
+        pickupDate: {type: string, format: date, example: '2027-01-10'}
+        deliveryAddress: {type: string, example: 'Peenya Industrial Area, 2nd Stage'}
+        deliveryCity: {type: string, maxLength: 100, example: Bengaluru}
+        deliveryState: {type: string, maxLength: 100, example: Karnataka}
+        deliveryPincode: {type: string, maxLength: 10, example: '560058'}
+        expectedDeliveryDate: {type: string, format: date, nullable: true, example: '2027-01-12'}
+        expectedBudget: {type: number, nullable: true, minimum: 0, example: 34000}
+        additionalNotes: {type: string, nullable: true}
+    LoadUpdate:
+      type: object
+      description: Send only the fields that change
+      properties:
+        loadTitle: {type: string, maxLength: 200, example: Packaged foods}
+        goodsType: {type: string, maxLength: 100, example: Food}
+        totalWeight: {type: number, exclusiveMinimum: true, minimum: 0, example: 8}
+        weightUnit: {type: string, enum: [kg, tonne]}
+        requiredVehicleType: {type: string, maxLength: 100, nullable: true, description: Null means any vehicle type, example: Closed body}
+        description: {type: string, nullable: true}
+        pickupAddress: {type: string, example: 'Chakan MIDC, Phase 2, Gate 5'}
+        pickupCity: {type: string, maxLength: 100, example: Pune}
+        pickupState: {type: string, maxLength: 100, example: Maharashtra}
+        pickupPincode: {type: string, maxLength: 10, example: '410501'}
+        pickupDate: {type: string, format: date, example: '2027-01-10'}
+        deliveryAddress: {type: string, example: 'Peenya Industrial Area, 2nd Stage'}
+        deliveryCity: {type: string, maxLength: 100, example: Bengaluru}
+        deliveryState: {type: string, maxLength: 100, example: Karnataka}
+        deliveryPincode: {type: string, maxLength: 10, example: '560058'}
+        expectedDeliveryDate: {type: string, format: date, nullable: true, example: '2027-01-12'}
+        expectedBudget: {type: number, nullable: true, minimum: 0, example: 34000}
+        additionalNotes: {type: string, nullable: true}
+      minProperties: 1
+    LoadSummary:
+      type: object
+      required: [loadId, loadTitle, loadStatus]
+      properties:
+        loadId: {type: integer, format: int64}
+        loadTitle: {type: string, example: Packaged foods}
+        goodsType: {type: string, example: Food}
+        totalWeight: {type: number, example: 8}
+        weightUnit: {type: string, enum: [kg, tonne]}
+        pickupCity: {type: string, example: Pune}
+        pickupState: {type: string, example: Maharashtra}
+        pickupDate: {type: string, format: date, example: '2027-01-10'}
+        deliveryCity: {type: string, example: Bengaluru}
+        deliveryState: {type: string, example: Karnataka}
+        expectedDeliveryDate: {type: string, format: date, nullable: true, example: '2027-01-12'}
+        expectedBudget: {type: number, nullable: true, example: 34000}
+        loadStatus: {type: string, enum: [open, booked, in_transit, delivered, cancelled, expired]}
+    Load:
+      allOf:
+        - {$ref: '#/components/schemas/LoadInput'}
+        - type: object
+          required: [loadId, shipperId, loadStatus]
+          properties:
+            loadId: {type: integer, format: int64}
+            shipperId: {type: integer, format: int64}
+            loadStatus: {type: string, enum: [open, booked, in_transit, delivered, cancelled, expired]}
+            shipper: {$ref: '#/components/schemas/PersonSummary'}
+            quotationCount: {type: integer, description: Only for the owner and Admin}
+            myQuotation:
+              type: object
+              allOf:
+                - {$ref: '#/components/schemas/LoadQuotation'}
+              nullable: true
+              description: The caller's newest quotation for this load. Only for a transporter.
+            bookingId: {type: integer, format: int64, nullable: true, description: Only for people in the booking and Admin}
+            createdAt: {type: string, format: date-time}
+            updatedAt: {type: string, format: date-time}
+    LoadList:
+      type: object
+      required: [items, pagination]
+      properties: {items: {type: array, items: {$ref: '#/components/schemas/Load'}}, pagination: {$ref: '#/components/schemas/Pagination'}}
+    LoadQuotationInput:
+      type: object
+      required: [quotationAmount]
+      properties:
+        quotationAmount: {type: number, exclusiveMinimum: true, minimum: 0, description: Price in INR for the whole load, example: 31500}
+        quotationMessage: {type: string, example: I can load before 8 AM.}
+    LoadQuotation:
+      type: object
+      required: [quotationId, loadId, transporterId, quotationAmount, quotationStatus]
+      properties:
+        quotationId: {type: integer, format: int64}
+        loadId: {type: integer, format: int64}
+        transporterId: {type: integer, format: int64}
+        quotationAmount: {type: number, example: 31500}
+        quotationMessage: {type: string, nullable: true, example: I can load before 8 AM.}
+        quotationStatus: {type: string, enum: [pending, accepted, rejected, withdrawn]}
+        load: {$ref: '#/components/schemas/LoadSummary'}
+        transporter: {$ref: '#/components/schemas/TransporterSummary'}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    LoadQuotationList:
+      type: object
+      required: [items, pagination]
+      properties: {items: {type: array, items: {$ref: '#/components/schemas/LoadQuotation'}}, pagination: {$ref: '#/components/schemas/Pagination'}}
+    TripInput:
+      type: object
+      description: 'A return route: the empty trip back that a transporter publishes'
+      required: [pickupCity, pickupState, deliveryCity, deliveryState, availableDate, availableCapacity, capacityUnit, expectedRate]
+      properties:
+        pickupCity: {type: string, maxLength: 100, example: Pune}
+        pickupState: {type: string, maxLength: 100, example: Maharashtra}
+        deliveryCity: {type: string, maxLength: 100, example: Bengaluru}
+        deliveryState: {type: string, maxLength: 100, example: Karnataka}
+        availableDate: {type: string, format: date, example: '2027-01-13'}
+        availableCapacity: {type: number, exclusiveMinimum: true, minimum: 0, example: 14}
+        capacityUnit: {type: string, enum: [kg, tonne]}
+        expectedRate: {type: number, minimum: 0, example: 52000}
+        additionalNotes: {type: string, nullable: true}
+    TripUpdate:
+      type: object
+      description: Send only the fields that change
+      properties:
+        pickupCity: {type: string, maxLength: 100, example: Pune}
+        pickupState: {type: string, maxLength: 100, example: Maharashtra}
+        deliveryCity: {type: string, maxLength: 100, example: Bengaluru}
+        deliveryState: {type: string, maxLength: 100, example: Karnataka}
+        availableDate: {type: string, format: date, example: '2027-01-13'}
+        availableCapacity: {type: number, exclusiveMinimum: true, minimum: 0, example: 14}
+        capacityUnit: {type: string, enum: [kg, tonne]}
+        expectedRate: {type: number, minimum: 0, example: 52000}
+        additionalNotes: {type: string, nullable: true}
+      minProperties: 1
+    TripSummary:
+      type: object
+      required: [tripId, tripStatus]
+      properties:
+        tripId: {type: integer, format: int64}
+        pickupCity: {type: string, example: Pune}
+        pickupState: {type: string, example: Maharashtra}
+        deliveryCity: {type: string, example: Bengaluru}
+        deliveryState: {type: string, example: Karnataka}
+        availableDate: {type: string, format: date, example: '2027-01-13'}
+        availableCapacity: {type: number, example: 14}
+        capacityUnit: {type: string, enum: [kg, tonne]}
+        expectedRate: {type: number, example: 52000}
+        tripStatus: {type: string, enum: [open, booked, completed, cancelled]}
+    Trip:
+      allOf:
+        - {$ref: '#/components/schemas/TripInput'}
+        - type: object
+          required: [tripId, transporterId, tripStatus]
+          properties:
+            tripId: {type: integer, format: int64}
+            transporterId: {type: integer, format: int64}
+            tripStatus: {type: string, enum: [open, booked, completed, cancelled]}
+            transporter: {$ref: '#/components/schemas/TransporterSummary'}
+            offerCount: {type: integer, description: Only for the owner and Admin}
+            myOffer:
+              type: object
+              allOf:
+                - {$ref: '#/components/schemas/RouteOffer'}
+              nullable: true
+              description: The caller's newest offer on this route. Only for a shipper.
+            bookingId: {type: integer, format: int64, nullable: true, description: Only for people in the booking and Admin}
+            createdAt: {type: string, format: date-time}
+            updatedAt: {type: string, format: date-time}
+    TripList:
+      type: object
+      required: [items, pagination]
+      properties: {items: {type: array, items: {$ref: '#/components/schemas/Trip'}}, pagination: {$ref: '#/components/schemas/Pagination'}}
+    RouteOfferInput:
+      type: object
+      required: [offeredAmount, goodsType, totalWeight, weightUnit, pickupAddress, deliveryAddress, pickupDate]
+      properties:
+        offeredAmount: {type: number, exclusiveMinimum: true, minimum: 0, description: Price in INR for the return route, example: 56000}
+        offerMessage: {type: string, example: Forklift at both places.}
+        goodsType: {type: string, maxLength: 100, example: Food}
+        totalWeight: {type: number, exclusiveMinimum: true, minimum: 0, example: 8}
+        weightUnit: {type: string, enum: [kg, tonne]}
+        pickupAddress: {type: string, example: 'Chakan MIDC, Phase 2, Gate 5'}
+        deliveryAddress: {type: string, example: 'Peenya Industrial Area, 2nd Stage'}
+        pickupDate: {type: string, format: date, example: '2027-01-10'}
+    RouteOffer:
+      type: object
+      required: [routeOfferId, tripId, shipperId, offeredAmount, offerStatus]
+      properties:
+        routeOfferId: {type: integer, format: int64}
+        tripId: {type: integer, format: int64}
+        shipperId: {type: integer, format: int64}
+        offeredAmount: {type: number, example: 56000}
+        offerMessage: {type: string, nullable: true, example: Forklift at both places.}
+        goodsType: {type: string, nullable: true, example: Food}
+        totalWeight: {type: number, nullable: true, example: 8}
+        weightUnit: {type: string, enum: [kg, tonne], nullable: true}
+        pickupAddress: {type: string, nullable: true, example: 'Chakan MIDC, Phase 2, Gate 5'}
+        deliveryAddress: {type: string, nullable: true, example: 'Peenya Industrial Area, 2nd Stage'}
+        pickupDate: {type: string, format: date, nullable: true, example: '2027-01-10'}
+        offerStatus: {type: string, enum: [pending, accepted, rejected, withdrawn]}
+        trip: {$ref: '#/components/schemas/TripSummary'}
+        shipper: {$ref: '#/components/schemas/PersonSummary'}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    RouteOfferList:
+      type: object
+      required: [items, pagination]
+      properties: {items: {type: array, items: {$ref: '#/components/schemas/RouteOffer'}}, pagination: {$ref: '#/components/schemas/Pagination'}}
+    DecisionRequest:
+      type: object
+      required: [decision]
+      properties: {decision: {type: string, enum: [accept, reject]}}
+    QuotationDecisionResult:
+      type: object
+      required: [quotation]
+      properties:
+        quotation: {$ref: '#/components/schemas/LoadQuotation'}
+        booking: {type: object, allOf: [{$ref: '#/components/schemas/Booking'}], nullable: true, description: Filled when the quotation was accepted}
+    RouteOfferDecisionResult:
+      type: object
+      required: [offer]
+      properties:
+        offer: {$ref: '#/components/schemas/RouteOffer'}
+        booking: {type: object, allOf: [{$ref: '#/components/schemas/Booking'}], nullable: true, description: Filled when the offer was accepted}
+    BookingParty:
+      allOf:
+        - {$ref: '#/components/schemas/PersonSummary'}
+        - type: object
+          properties: {phoneNumber: {type: string, nullable: true, example: '9876543210'}}
+    Booking:
+      type: object
+      description: Has either loadId and quotationId, or tripId and routeOfferId, never both pairs
+      required: [bookingId, shipperId, transporterId, bookingType, agreedAmount, advancePercentageApplied, shipperCommissionPercentageApplied, transporterCommissionPercentageApplied, amounts, advanceDueAt, vehicleRegistrationNumber, bookingStatus]
+      properties:
+        bookingId: {type: integer, format: int64}
+        shipperId: {type: integer, format: int64}
+        transporterId: {type: integer, format: int64}
+        bookingType: {type: string, enum: [load, route]}
+        loadId: {type: integer, format: int64, nullable: true}
+        quotationId: {type: integer, format: int64, nullable: true}
+        tripId: {type: integer, format: int64, nullable: true}
+        routeOfferId: {type: integer, format: int64, nullable: true}
+        agreedAmount: {type: number, example: 31500}
+        advancePercentageApplied: {type: number, minimum: 0, maximum: 100, example: 30}
+        shipperCommissionPercentageApplied:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: Shipper commission percentage saved when the booking was made. A later change of the setting does not affect it.
+        transporterCommissionPercentageApplied:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: Transporter commission percentage saved when the booking was made. A later change of the setting does not affect it.
+        amounts: {$ref: '#/components/schemas/BookingAmounts'}
+        advanceDueAt: {type: string, format: date-time, description: '24 hours after the booking was made. If the advance is not paid by then, the booking is cancelled.'}
+        vehicleRegistrationNumber: {type: string, description: The vehicle number when the booking was made}
+        bookingStatus: {type: string, enum: [confirmed, in_progress, delivered, cancelled]}
+        cancellationReason: {type: string, nullable: true, description: Always filled when the booking is cancelled}
+        cancelledAt: {type: string, format: date-time, nullable: true}
+        cancelledBy: {type: integer, format: int64, nullable: true, description: Null when the system cancelled an unpaid booking}
+        pickedUpAt: {type: string, format: date-time, nullable: true}
+        deliveredAt: {type: string, format: date-time, nullable: true}
+        trackingStatus: {type: string, enum: [waiting, active, paused, completed, cancelled]}
+        shipper: {$ref: '#/components/schemas/BookingParty'}
+        transporter: {$ref: '#/components/schemas/BookingParty'}
+        vehicle: {type: object, allOf: [{$ref: '#/components/schemas/VehicleSummary'}], nullable: true}
+        load: {type: object, allOf: [{$ref: '#/components/schemas/LoadSummary'}], nullable: true}
+        trip: {type: object, allOf: [{$ref: '#/components/schemas/TripSummary'}], nullable: true}
+        payments: {type: array, items: {$ref: '#/components/schemas/Payment'}}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    BookingAmounts:
+      type: object
+      description: Calculated by the backend from agreedAmount and the percentages saved on the booking
+      required: [advanceAmount, shipperCommission, finalAmount, shipperTotal, transporterCommission, transporterPayout]
+      properties:
+        advanceAmount: {type: number, example: 9450, description: Advance percentage of the agreed amount}
+        shipperCommission: {type: number, example: 787.5, description: Added to the final payment}
+        finalAmount: {type: number, example: 22837.5, description: 'Agreed amount less the advance, plus the shipper commission'}
+        shipperTotal: {type: number, example: 32287.5}
+        transporterCommission: {type: number, example: 787.5, description: Taken from the payout}
+        transporterPayout: {type: number, example: 30712.5, description: Agreed amount less the transporter commission}
+    DeliveryConfirmation:
+      type: object
+      required: [code]
+      properties:
+        code: {type: string, pattern: '^[0-9]{6}$', example: '482913', description: The code that the person who receives the goods tells the transporter}
+        latitude: {type: number, minimum: -90, maximum: 90, example: 19.2967}
+        longitude: {type: number, minimum: -180, maximum: 180, example: 73.0631}
+        description: {type: string, description: Note for the shipper}
+    BookingDetails:
+      allOf:
+        - {$ref: '#/components/schemas/Booking'}
+        - type: object
+          properties:
+            load: {type: object, allOf: [{$ref: '#/components/schemas/Load'}], nullable: true}
+            routeOffer: {type: object, allOf: [{$ref: '#/components/schemas/RouteOffer'}], nullable: true}
+            tracking: {$ref: '#/components/schemas/Tracking'}
+            settlement: {type: object, allOf: [{$ref: '#/components/schemas/Settlement'}], nullable: true, description: Only for the transporter and Admin}
+    BookingList:
+      type: object
+      required: [items, pagination]
+      properties: {items: {type: array, items: {$ref: '#/components/schemas/Booking'}}, pagination: {$ref: '#/components/schemas/Pagination'}}
+    CancelBookingResult:
+      type: object
+      required: [booking, refundStatus]
+      properties: {booking: {$ref: '#/components/schemas/Booking'}, refundStatus: {type: string, enum: [not_required, pending, successful, failed]}}
+    TrackingStep:
+      type: object
+      description: Optional place and note saved with the tracking event
+      properties:
+        latitude: {type: number, minimum: -90, maximum: 90, example: 19.2967}
+        longitude: {type: number, minimum: -180, maximum: 180, example: 73.0631}
+        description: {type: string, description: Note for the shipper}
+    TrackingEventInput:
+      type: object
+      required: [eventType]
+      properties:
+        eventType: {type: string, enum: [reached_pickup, in_transit, reached_delivery]}
+        occurredAt: {type: string, format: date-time, description: Leave out to use the time on the server}
+        latitude: {type: number, minimum: -90, maximum: 90, example: 19.2967}
+        longitude: {type: number, minimum: -180, maximum: 180, example: 73.0631}
+        description: {type: string}
+    TrackingEvent:
+      type: object
+      required: [trackingEventId, bookingId, eventType, occurredAt]
+      properties:
+        trackingEventId: {type: integer, format: int64}
+        bookingId: {type: integer, format: int64}
+        trackingSessionId: {type: integer, format: int64, nullable: true}
+        eventType:
+          type: string
+          enum: [tracking_started, reached_pickup, picked_up, tracking_paused, tracking_resumed, in_transit, reached_delivery, delivered, tracking_cancelled]
+        description: {type: string, nullable: true}
+        latitude: {type: number, minimum: -90, maximum: 90, nullable: true, example: 19.2967}
+        longitude: {type: number, minimum: -180, maximum: 180, nullable: true, example: 73.0631}
+        createdBy: {type: integer, format: int64, nullable: true}
+        occurredAt: {type: string, format: date-time}
+        createdAt: {type: string, format: date-time}
+    TrackingSession:
+      type: object
+      required: [trackingSessionId, bookingId, trackingStatus]
+      properties:
+        trackingSessionId: {type: integer, format: int64}
+        bookingId: {type: integer, format: int64}
+        trackingStatus: {type: string, enum: [waiting, active, paused, completed, cancelled]}
+        startedAt: {type: string, format: date-time, nullable: true}
+        pausedAt: {type: string, format: date-time, nullable: true}
+        endedAt: {type: string, format: date-time, nullable: true}
+        lastLatitude: {type: number, minimum: -90, maximum: 90, nullable: true}
+        lastLongitude: {type: number, minimum: -180, maximum: 180, nullable: true}
+        lastLocationAt: {type: string, format: date-time, nullable: true, description: Always show this time. An old position must not look live.}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    Tracking:
+      type: object
+      required: [session, events]
+      properties: {session: {$ref: '#/components/schemas/TrackingSession'}, events: {type: array, items: {$ref: '#/components/schemas/TrackingEvent'}}}
+    LocationPoint:
+      type: object
+      required: [latitude, longitude, recordedAt]
+      properties:
+        latitude: {type: number, minimum: -90, maximum: 90, example: 19.2967}
+        longitude: {type: number, minimum: -180, maximum: 180, example: 73.0631}
+        accuracyMeters: {type: number, minimum: 0, example: 8}
+        speed: {type: number, minimum: 0, description: Meters per second, example: 14.4}
+        heading: {type: number, minimum: 0, maximum: 360, description: Direction in degrees, example: 342}
+        recordedAt: {type: string, format: date-time, description: Time on the phone when the point was read}
+    LocationBatch:
+      type: object
+      required: [points]
+      properties: {points: {type: array, minItems: 1, maxItems: 100, items: {$ref: '#/components/schemas/LocationPoint'}}}
+    LocationBatchResult:
+      type: object
+      required: [acceptedCount, rejectedCount, session]
+      properties:
+        acceptedCount: {type: integer}
+        rejectedCount: {type: integer, description: Repeated points and points with values out of range or a future time}
+        session: {$ref: '#/components/schemas/TrackingSession'}
+    Payment:
+      type: object
+      required: [paymentId, bookingId, paymentType, amount, paymentStatus]
+      properties:
+        paymentId: {type: integer, format: int64}
+        bookingId: {type: integer, format: int64}
+        paymentType: {type: string, enum: [advance, final]}
+        amount: {type: number}
+        paymentStatus: {type: string, enum: [pending, successful, failed, refunded]}
+        transactionReference: {type: string, nullable: true}
+        paymentMethod: {type: string, nullable: true, example: UPI}
+        paidAt: {type: string, format: date-time, nullable: true}
+        refundAmount: {type: number, nullable: true}
+        refundStatus: {type: string, enum: [pending, successful, failed], nullable: true}
+        refundTransactionReference: {type: string, nullable: true}
+        refundedAt: {type: string, format: date-time, nullable: true}
+        refundReason: {type: string, nullable: true}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    PaymentList:
+      type: object
+      required: [items, pagination]
+      properties: {items: {type: array, items: {$ref: '#/components/schemas/Payment'}}, pagination: {$ref: '#/components/schemas/Pagination'}}
+    PaymentInitiation:
+      type: object
+      required: [payment]
+      properties:
+        payment: {$ref: '#/components/schemas/Payment'}
+        checkoutUrl: {type: string, format: uri, nullable: true}
+        providerOrderId: {type: string, nullable: true}
+    Settlement:
+      type: object
+      required: [settlementId, bookingId, transporterId, settlementAmount, settlementStatus]
+      properties:
+        settlementId: {type: integer, format: int64}
+        bookingId: {type: integer, format: int64}
+        transporterId: {type: integer, format: int64}
+        settlementAmount: {type: number}
+        settlementStatus: {type: string, enum: [pending, processing, successful, failed]}
+        transactionReference: {type: string, nullable: true}
+        retryCount: {type: integer}
+        lastAttemptAt: {type: string, format: date-time, nullable: true}
+        nextRetryAt: {type: string, format: date-time, nullable: true}
+        lastErrorMessage: {type: string, nullable: true}
+        failureType: {type: string, nullable: true}
+        destinationAccountHolder: {type: string}
+        destinationAccountNumberMasked: {type: string, example: XXXXXX1234}
+        destinationIfscCode: {type: string}
+        settledAt: {type: string, format: date-time, nullable: true}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    SettlementList:
+      type: object
+      required: [items, pagination]
+      properties: {items: {type: array, items: {$ref: '#/components/schemas/Settlement'}}, pagination: {$ref: '#/components/schemas/Pagination'}}
+    Conversation:
+      type: object
+      required: [conversationId, shipperId, transporterId, unreadCount]
+      properties:
+        conversationId: {type: integer, format: int64}
+        shipperId: {type: integer, format: int64}
+        transporterId: {type: integer, format: int64}
+        otherParticipant: {$ref: '#/components/schemas/PersonSummary'}
+        lastMessage: {type: object, allOf: [{$ref: '#/components/schemas/Message'}], nullable: true}
+        unreadCount: {type: integer}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    Message:
+      type: object
+      required: [messageId, conversationId, senderId, messageText, messageStatus, sentAt]
+      properties:
+        messageId: {type: integer, format: int64}
+        conversationId: {type: integer, format: int64}
+        senderId: {type: integer, format: int64}
+        messageText: {type: string}
+        messageStatus: {type: string, enum: [sent, delivered, read]}
+        sentAt: {type: string, format: date-time}
+        deliveredAt: {type: string, format: date-time, nullable: true}
+        readAt: {type: string, format: date-time, nullable: true}
+    Notification:
+      type: object
+      required: [notificationId, userId, notificationType, title, message, isRead, createdAt]
+      properties:
+        notificationId: {type: integer, format: int64}
+        userId: {type: integer, format: int64}
+        notificationType: {type: string, maxLength: 50, example: quotation_received}
+        title: {type: string, maxLength: 200}
+        message: {type: string}
+        relatedEntityType: {type: string, maxLength: 50, nullable: true, example: load_quotation}
+        relatedId: {type: integer, format: int64, nullable: true}
+        isRead: {type: boolean}
+        readAt: {type: string, format: date-time, nullable: true}
+        createdAt: {type: string, format: date-time}
+    NotificationList:
+      type: object
+      required: [items, pagination]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/Notification'}}
+        pagination: {$ref: '#/components/schemas/Pagination'}
+        unreadCount: {type: integer}
+    Dashboard:
+      type: object
+      description: Counts for the signed-in person's home page
+      required: [role]
+      properties:
+        role: {type: string, enum: [shipper, transporter]}
+        verificationStatus: {type: string, enum: [pending, approved, rejected, resubmission_required], nullable: true}
+        openLoads: {type: integer, description: 'Shipper: own open loads. Transporter: open loads that fit the vehicle.'}
+        openTrips: {type: integer, description: 'Transporter: own open return routes. Shipper: open return routes.'}
+        pendingQuotations: {type: integer, description: 'Shipper: waiting for a decision. Transporter: sent and waiting.'}
+        pendingRouteOffers: {type: integer, description: 'Transporter: waiting for a decision. Shipper: sent and waiting.'}
+        activeBookings: {type: integer}
+        unreadNotifications: {type: integer}
+        unreadMessages: {type: integer}
+        currentBooking: {type: object, allOf: [{$ref: '#/components/schemas/Booking'}], nullable: true, description: The booking that is on the road now}
+        paymentsDue:
+          type: array
+          description: Shipper only. Payments that can be made now.
+          items:
+            type: object
+            required: [bookingId, paymentType, amount]
+            properties:
+              bookingId: {type: integer, format: int64}
+              paymentType: {type: string, enum: [advance, final]}
+              amount: {type: number}
+              dueAt: {type: string, format: date-time, nullable: true, description: advanceDueAt of the booking. Null for a final payment.}
+    HistorySummary:
+      type: object
+      required: [year]
+      properties:
+        year: {type: integer, example: 2026}
+        completedBookings: {type: integer}
+        cancelledBookings: {type: integer}
+        quotationCount: {type: integer, description: 'Transporter: quotations sent'}
+        loadCount: {type: integer, description: 'Shipper: loads published'}
+        routeBookings: {type: integer, description: Bookings made from return routes}
+        totalAmount: {type: number, description: 'Shipper: successful payments less refunds. Transporter: successful settlements.'}
+    AdminDashboard:
+      type: object
+      description: All numbers come from the records at the time of the request
+      properties:
+        generatedAt: {type: string, format: date-time}
+        users:
+          type: object
+          properties: {total: {type: integer}, shippers: {type: integer}, transporters: {type: integer}}
+        openLoads: {type: integer}
+        openTrips: {type: integer}
+        activeBookings: {type: integer}
+        bookingsInProgress: {type: integer}
+        waitingReviews:
+          type: object
+          properties: {verifications: {type: integer}, bankAccounts: {type: integer}, oldestSubmittedAt: {type: string, format: date-time, nullable: true}}
+        failedSettlements: {type: array, items: {$ref: '#/components/schemas/Settlement'}}
+        unpaidFinalPayments: {type: integer, description: Delivered bookings whose final payment is not made}
+        bookingsByWeek:
+          type: array
+          items:
+            type: object
+            required: [weekStart, loadBookings, routeBookings]
+            properties: {weekStart: {type: string, format: date}, loadBookings: {type: integer}, routeBookings: {type: integer}}
+        currentMonth:
+          type: object
+          properties: {paidByShippers: {type: number}, paidToTransporters: {type: number}, refunded: {type: number}}
+    AdminUserRow:
+      allOf:
+        - {$ref: '#/components/schemas/User'}
+        - type: object
+          properties:
+            city: {type: string, nullable: true, example: Bhiwandi}
+            state: {type: string, nullable: true, example: Maharashtra}
+            businessName: {type: string, nullable: true, example: Kumar Traders}
+            bankAccountStatus: {type: string, enum: [pending, approved, rejected], nullable: true}
+    UserList:
+      type: object
+      required: [items, pagination]
+      properties: {items: {type: array, items: {$ref: '#/components/schemas/AdminUserRow'}}, pagination: {$ref: '#/components/schemas/Pagination'}}
+    AdminUserDetails:
+      type: object
+      required: [user]
+      properties:
+        user: {$ref: '#/components/schemas/User'}
+        shipperProfile: {type: object, allOf: [{$ref: '#/components/schemas/ShipperProfile'}], nullable: true}
+        transporterProfile: {type: object, allOf: [{$ref: '#/components/schemas/TransporterProfile'}], nullable: true}
+        vehicle: {type: object, allOf: [{$ref: '#/components/schemas/Vehicle'}], nullable: true}
+        verification: {type: object, allOf: [{$ref: '#/components/schemas/Verification'}], nullable: true}
+        bankAccount: {type: object, allOf: [{$ref: '#/components/schemas/BankAccount'}], nullable: true}
+        activity:
+          type: object
+          properties:
+            completedBookings: {type: integer}
+            activeBookings: {type: integer}
+            cancelledBookings: {type: integer}
+            loadsPublished: {type: integer}
+            routesPublished: {type: integer}
+            quotationsSent: {type: integer}
+            routeOffersSent: {type: integer}
+    AccountStatusRequest:
+      type: object
+      required: [accountStatus]
+      properties: {accountStatus: {type: string, enum: [active, inactive, suspended]}}
+    VerificationRow: {allOf: [{$ref: '#/components/schemas/Verification'}, {type: object, properties: {user: {$ref: '#/components/schemas/AdminUserRow'}}}]}
+    VerificationList:
+      type: object
+      required: [items, pagination]
+      properties: {items: {type: array, items: {$ref: '#/components/schemas/VerificationRow'}}, pagination: {$ref: '#/components/schemas/Pagination'}}
+    VerificationDecisionRequest:
+      type: object
+      required: [decision]
+      properties:
+        documentId: {type: integer, format: int64, nullable: true, description: Send it to decide one document. Leave it out to decide the whole verification.}
+        decision: {type: string, enum: [approve, reject, request_resubmission]}
+        rejectionReason:
+          type: string
+          minLength: 1
+          example: The scan is not clear enough to read
+          description: Required for reject and request_resubmission, for a document and for the whole verification. The user sees this text.
+    BankAccountRow: {allOf: [{$ref: '#/components/schemas/BankAccount'}, {type: object, properties: {user: {$ref: '#/components/schemas/AdminUserRow'}}}]}
+    BankAccountList:
+      type: object
+      required: [items, pagination]
+      properties: {items: {type: array, items: {$ref: '#/components/schemas/BankAccountRow'}}, pagination: {$ref: '#/components/schemas/Pagination'}}
+    BankAccountDecisionRequest:
+      type: object
+      required: [decision]
+      properties: {decision: {type: string, enum: [approve, reject]}, rejectionReason: {type: string, description: Required for reject}}
+    PlatformConfiguration:
+      type: object
+      required: [configurationId, settingKey, settingValue]
+      properties:
+        configurationId: {type: integer, format: int64}
+        settingKey:
+          type: string
+          enum: [advance_payment_percentage, shipper_commission_percentage, transporter_commission_percentage, ai_daily_message_limit, maintenance_mode]
+        settingValue: {type: number}
+        effectiveFrom: {type: string, format: date-time, nullable: true}
+        effectiveUntil: {type: string, format: date-time, nullable: true}
+        description: {type: string, nullable: true}
+        updatedBy: {type: integer, format: int64}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    PlatformConfigurationUpdate:
+      type: object
+      required: [settingKey, settingValue]
+      properties:
+        settingKey: {type: string, enum: [advance_payment_percentage, shipper_commission_percentage, transporter_commission_percentage, ai_daily_message_limit]}
+        settingValue: {type: number, minimum: 0, example: 2.5, description: 'A percentage from 0 to 100, or the number of AI messages a person may send in a day'}
+        description: {type: string}
+    PlatformFees:
+      type: object
+      required: [advancePaymentPercentage, shipperCommissionPercentage, transporterCommissionPercentage]
+      properties:
+        advancePaymentPercentage: {type: number, minimum: 0, maximum: 100, example: 30}
+        shipperCommissionPercentage: {type: number, minimum: 0, maximum: 100, example: 2.5}
+        transporterCommissionPercentage: {type: number, minimum: 0, maximum: 100, example: 2.5}
+    MaintenanceUpdate:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: {type: boolean}
+        expectedBackAt: {type: string, format: date-time, nullable: true, description: Leave empty when the return time is not known}
+    Maintenance:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: {type: boolean}
+        startedAt: {type: string, format: date-time, nullable: true}
+        expectedBackAt: {type: string, format: date-time, nullable: true, description: When it is null the page says "We will be back soon"}
+    AiConversation:
+      type: object
+      required: [aiConversationId, conversationStatus]
+      properties:
+        aiConversationId: {type: integer, format: int64}
+        title: {type: string, maxLength: 200, nullable: true}
+        conversationStatus: {type: string, enum: [active, archived]}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    AiConversationList:
+      type: object
+      required: [items, pagination]
+      properties: {items: {type: array, items: {$ref: '#/components/schemas/AiConversation'}}, pagination: {$ref: '#/components/schemas/Pagination'}}
+    AiCard:
+      type: object
+      description: A result shown under an answer. Its values come from the backend, never from the text of the model.
+      required: [cardType]
+      properties:
+        cardType: {type: string, enum: [load, route, quotation, route_offer, booking, tracking, payment, settlement, user, verification, report, action]}
+        relatedId: {type: integer, format: int64, nullable: true, description: Id of the record to open}
+        viewOnly: {type: boolean, description: True for another transporter's route}
+        reasons: {type: array, items: {type: string}, description: Why this result fits}
+        data: {type: object, additionalProperties: true, description: Fields of the record}
+        action: {type: object, allOf: [{$ref: '#/components/schemas/AiAction'}], nullable: true, description: Filled when cardType is action}
+    AiMessage:
+      type: object
+      required: [aiMessageId, aiConversationId, senderType, createdAt]
+      properties:
+        aiMessageId: {type: integer, format: int64}
+        aiConversationId: {type: integer, format: int64}
+        senderType: {type: string, enum: [user, assistant]}
+        messageContent: {type: string, nullable: true}
+        cards: {type: array, items: {$ref: '#/components/schemas/AiCard'}}
+        myFeedback: {type: object, allOf: [{$ref: '#/components/schemas/AiFeedback'}], nullable: true}
+        createdAt: {type: string, format: date-time}
+    AiMessageInput:
+      type: object
+      required: [messageContent]
+      properties: {messageContent: {type: string, minLength: 1, maxLength: 2000, example: Find me a load back to Kochi}}
+    AiReply:
+      type: object
+      required: [userMessage, assistantMessage]
+      properties: {userMessage: {$ref: '#/components/schemas/AiMessage'}, assistantMessage: {$ref: '#/components/schemas/AiMessage'}}
+    AiAction:
+      type: object
+      description: An action that the assistant prepared. Nothing runs before the same person confirms it.
+      required: [aiActionId, aiConversationId, actionType, actionParameters, actionStatus, expiresAt]
+      properties:
+        aiActionId: {type: integer, format: int64}
+        aiConversationId: {type: integer, format: int64}
+        aiMessageId: {type: integer, format: int64, nullable: true}
+        actionType: {type: string, enum: [publish_load, publish_route, submit_quotation, submit_route_offer, accept_quotation, accept_route_offer]}
+        actionParameters:
+          type: object
+          additionalProperties: true
+          description: publish_load uses LoadInput; publish_route uses TripInput; submit_quotation uses loadId and LoadQuotationInput; submit_route_offer uses tripId and RouteOfferInput; accept_quotation uses quotationId; accept_route_offer uses routeOfferId.
+        actionStatus: {type: string, enum: [pending_confirmation, confirmed, executing, completed, failed, cancelled, expired]}
+        actionResult: {type: object, nullable: true, additionalProperties: true, description: Ids of the records that were created, example: {bookingId: 3014}}
+        failureReason: {type: string, nullable: true}
+        confirmedAt: {type: string, format: date-time, nullable: true}
+        executedAt: {type: string, format: date-time, nullable: true}
+        expiresAt: {type: string, format: date-time}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    AiFeedbackInput:
+      type: object
+      required: [rating]
+      properties: {rating: {type: integer, minimum: 1, maximum: 5}, feedbackText: {type: string}}
+    AiFeedback:
+      type: object
+      required: [aiFeedbackId, aiMessageId, rating]
+      properties:
+        aiFeedbackId: {type: integer, format: int64}
+        aiMessageId: {type: integer, format: int64}
+        rating: {type: integer, minimum: 1, maximum: 5}
+        feedbackText: {type: string, nullable: true}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    Health:
+      type: object
+      required: [status]
+      properties: {status: {type: string, enum: [ok, unavailable]}}
+    GoogleRegisterResponse:
+      type: object
+      required: [user, emailVerificationRequired]
+      properties:
+        user: {$ref: '#/components/schemas/User'}
+        emailVerificationRequired: {type: boolean, description: True when Google does not vouch for the address. A 6-digit code was sent; continue with POST /auth/verify-email.}
+        auth: {type: object, allOf: [{$ref: '#/components/schemas/AuthResponse'}], nullable: true, description: Filled when no code is needed}
+        codeExpiresAt: {type: string, format: date-time, nullable: true}
