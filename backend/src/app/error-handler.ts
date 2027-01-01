@@ -1,19 +1,7 @@
-import type {
-  ErrorRequestHandler,
-} from "express";
+import type { ErrorRequestHandler } from "express";
 
-export class AppError extends Error {
-  public readonly statusCode: number;
-
-  constructor(message: string, statusCode = 500) {
-    super(message);
-
-    this.name = "AppError";
-    this.statusCode = statusCode;
-
-    Object.setPrototypeOf(this, new.target.prototype);
-  }
-}
+import { ApplicationError } from "../shared/errors/application-error.js";
+import { logger } from "../shared/logging/logger.js";
 
 export const errorHandler: ErrorRequestHandler = (
   error: unknown,
@@ -21,19 +9,38 @@ export const errorHandler: ErrorRequestHandler = (
   res,
   _next,
 ): void => {
-  console.error("API Error:", error);
+  if (error instanceof ApplicationError) {
+    logger.warn(
+      {
+        code: error.code,
+        statusCode: error.statusCode,
+      },
+      error.message,
+    );
 
-  if (error instanceof AppError) {
     res.status(error.statusCode).json({
       success: false,
-      message: error.message,
+      error: {
+        code: error.code,
+        message: error.message,
+      },
     });
 
     return;
   }
 
+  logger.error(
+    {
+      err: error,
+    },
+    "Unexpected application error",
+  );
+
   res.status(500).json({
     success: false,
-    message: "Internal server error",
+    error: {
+      code: "INTERNAL_SERVER_ERROR",
+      message: "Internal server error",
+    },
   });
 };
