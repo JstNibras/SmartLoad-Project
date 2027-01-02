@@ -1,6 +1,5 @@
-import type { Prisma } from "../../../../../generated/prisma/client.js";
-
 import { BaseRepository } from "../../../../infrastructure/persistence/base.repository.js";
+import type { TransactionContext } from "../../../../shared/database/transaction.interface.js";
 
 export class PrismaBookingRepository extends BaseRepository {
   constructor() {
@@ -9,7 +8,7 @@ export class PrismaBookingRepository extends BaseRepository {
 
   async findById(
     bookingId: bigint,
-    transaction?: Prisma.TransactionClient,
+    transaction?: TransactionContext,
   ) {
     return this.execute(
       (client) =>

@@ -9,6 +9,28 @@ export const errorHandler: ErrorRequestHandler = (
   res,
   _next,
 ): void => {
+  // express.json() attaches the raw body to its parse error.
+  // Never log that error object: the body may contain a password.
+  if (error instanceof SyntaxError && "body" in error) {
+    logger.warn(
+      {
+        code: "VALIDATION_ERROR",
+        statusCode: 400,
+      },
+      "Malformed JSON body",
+    );
+
+    res.status(400).json({
+      success: false,
+      error: {
+        code: "VALIDATION_ERROR",
+        message: "Malformed JSON body",
+      },
+    });
+
+    return;
+  }
+
   if (error instanceof ApplicationError) {
     logger.warn(
       {
