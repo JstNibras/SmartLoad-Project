@@ -7,7 +7,10 @@ import type {
 } from "../../../../shared/contracts/registration.contracts.js";
 import type { TransactionContext } from "../../../../shared/database/transaction.interface.js";
 import { ApplicationError } from "../../../../shared/errors/application-error.js";
-import type { UserRepository } from "../../application/interfaces/user.repository.js";
+import type {
+  UserCredentials,
+  UserRepository,
+} from "../../application/interfaces/user.repository.js";
 
 function toRegisteredUser(row: Omit<Users, "password_hash">): RegisteredUser {
   return {
@@ -77,6 +80,29 @@ export class PrismaUserRepository
     );
 
     return row ? toRegisteredUser(row) : null;
+  }
+
+  async findById(userId: bigint): Promise<RegisteredUser | null> {
+    const row = await this.execute((client) =>
+      client.users.findUnique({
+        where: { user_id: userId },
+        omit: { password_hash: true },
+      }),
+    );
+
+    return row ? toRegisteredUser(row) : null;
+  }
+
+  async findCredentialsByEmail(
+    email: string,
+  ): Promise<UserCredentials | null> {
+    const row = await this.execute((client) =>
+      client.users.findUnique({ where: { email } }),
+    );
+
+    return row
+      ? { user: toRegisteredUser(row), passwordHash: row.password_hash }
+      : null;
   }
 
   async markEmailVerified(

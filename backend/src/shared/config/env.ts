@@ -40,6 +40,10 @@ const envSchema = z.object({
         .enum(["fatal", "error", "warn", "info", "debug", "trace"])
         .default("info"),
 
+    JWT_ACCESS_SECRET: z
+        .string()
+        .min(32),
+
     OTP_HASH_SECRET: z
         .string()
         .min(32),
@@ -76,6 +80,7 @@ export const config = {
   databaseUrl: parsedEnv.data.DATABASE_URL,
   shadowDatabaseUrl: parsedEnv.data.SHADOW_DATABASE_URL,
   logLevel: parsedEnv.data.LOG_LEVEL,
+  jwtAccessSecret: parsedEnv.data.JWT_ACCESS_SECRET,
   otpHashSecret: parsedEnv.data.OTP_HASH_SECRET,
   brevoApiKey: parsedEnv.data.BREVO_API_KEY,
   brevoSenderEmail: parsedEnv.data.BREVO_SENDER_EMAIL,
