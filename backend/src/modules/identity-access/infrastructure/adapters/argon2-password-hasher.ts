@@ -1,6 +1,6 @@
 import argon2 from "argon2";
 
-import type { PasswordHasher } from "../../application/interfaces/password-hasher.interface.js";
+import type { PasswordHasher } from "../../../../shared/contracts/password-hasher.interface.js";
 
 export class Argon2PasswordHasher implements PasswordHasher {
   async hash(plainText: string): Promise<string> {

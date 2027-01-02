@@ -3,6 +3,8 @@ import type {
   PrismaClient,
 } from "../../../generated/prisma/client.js";
 
+import type { TransactionContext } from "../../shared/database/transaction.interface.js";
+
 import { prisma } from "./prisma-client.js";
 
 type DatabaseClient = PrismaClient | Prisma.TransactionClient;
@@ -14,9 +16,11 @@ export abstract class BaseRepository {
 
   protected execute<T>(
     operation: (client: DatabaseClient) => Promise<T>,
-    transaction?: Prisma.TransactionClient,
+    transaction?: TransactionContext,
   ): Promise<T> {
-    const client = transaction ?? this.database;
+    const client = transaction
+      ? (transaction as unknown as Prisma.TransactionClient)
+      : this.database;
 
     return operation(client);
   }
