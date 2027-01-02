@@ -39,6 +39,16 @@ const envSchema = z.object({
     LOG_LEVEL: z
         .enum(["fatal", "error", "warn", "info", "debug", "trace"])
         .default("info"),
+
+    OTP_HASH_SECRET: z
+        .string()
+        .min(32),
+
+    BREVO_API_KEY: z
+        .string()
+        .min(1),
+
+    BREVO_SENDER_EMAIL: z.email(),
 });
 
 /**
@@ -66,4 +76,7 @@ export const config = {
   databaseUrl: parsedEnv.data.DATABASE_URL,
   shadowDatabaseUrl: parsedEnv.data.SHADOW_DATABASE_URL,
   logLevel: parsedEnv.data.LOG_LEVEL,
+  otpHashSecret: parsedEnv.data.OTP_HASH_SECRET,
+  brevoApiKey: parsedEnv.data.BREVO_API_KEY,
+  brevoSenderEmail: parsedEnv.data.BREVO_SENDER_EMAIL,
 } as const;

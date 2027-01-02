@@ -55,6 +55,12 @@ export interface RegisterAccountInput {
   businessName?: string | undefined;
 }
 
+export interface RegistrationResult {
+  user: RegisteredUser;
+  codeExpiresAt: Date;
+  codeSent: boolean;
+}
+
 export interface RegisterAccount {
-  execute(input: RegisterAccountInput): Promise<RegisteredUser>;
+  execute(input: RegisterAccountInput): Promise<RegistrationResult>;
 }
